@@ -41,7 +41,7 @@ A second run in the same minute changes nothing; `tests/cockpit-tools.test.sh` p
 
 Run the shared drive pass after the page generator has rendered `<h2 id="doelen">` and any project-specific content from the same scoped truth.
 The shared pass puts Vraag and Taak cards first; do not hand-author these cards in a host template.
-It keeps existing keyed answer forms and their `mikoSend(event, key)` handler for still-open entries.
+It keeps the keyed answer controls and their handler (such as `mikoSend(event, key)`) for still-open entries, but the form must not supply a second title, context or set of choices.
 Create complete new records using `bin/fm-captain-hold.sh --help` or `bin/fm-goal.sh --help`, and run the verifier before publishing.
 Use `cockpit-sync.py --help` for live truth paths, project selection, captain-waiting audit and required renderings.
 

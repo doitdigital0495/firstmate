@@ -588,7 +588,7 @@ sys.path.insert(0, sys.argv[1])
 import goal_drive
 page = ('<html><head></head><body><section id="beslissingen"><h2>old</h2>'
         '<form data-lavish-question="q-one" onsubmit="return hostSend(event,\'q-one\')"><button>Send</button></form>'
-        '<form data-lavish-question="ververs-alles" onsubmit="return hostSend(event,\'ververs-alles\')"></form>'
+        '<form id="ververs-knop" data-lavish-question="miko-board-refresh" onsubmit="return hostSend(event,\'miko-board-refresh\')"></form>'
         '<script>function hostSend(e,q){e.preventDefault();return false}</script></section><main>rest</main></body></html>')
 row = {'key': 'q-one', 'aliases': [], 'type': 'vraag', 'missing': [], 'about': 'Why', 'goal_links': {},
        'title': 'Question one', 'question': 'Question one', 'options': [{'value': 'a', 'label': 'A', 'detail': 'Do A'}],
@@ -596,7 +596,7 @@ row = {'key': 'q-one', 'aliases': [], 'type': 'vraag', 'missing': [], 'about': '
 truth = {'goals': [], 'section1': {'must': [row]}}
 out = goal_drive.render_captain_steps(page, truth)
 assert out.count('function hostSend') == 1, 'host script missing or duplicated'
-assert out.count('data-lavish-question="q-one"') == 1 and 'ververs-alles' in out, 'forms not kept'
+assert out.count('data-lavish-question="q-one"') == 1 and 'id="ververs-knop"' in out, 'forms not kept'
 assert out.index('class="fm-captain"') < out.index('function hostSend') < out.index('<main>'), 'script out of place'
 assert '<h2>old</h2>' not in out, 'old section kept'
 assert goal_drive.render_captain_steps(out, truth).count('function hostSend') == 1, 'second rebuild lost or duplicated it'
@@ -797,6 +797,50 @@ PY
 verify || fail "a correct page was rejected: $(cat "$TMP_ROOT/verify.out")"
 pass 'cockpit goal list: closed disclosure, complete counts and short/overridden titles; WBS and Kanban unchanged'
 cp "$SYNC_PAGE" "$TMP_ROOT/complete.html"
+flat_red=0
+for fragment in '<article><p>A nested card</p></article>' '<p>The demo needs one colour.</p>'; do
+  FRAGMENT="$fragment" python3 -I - "$TMP_ROOT/complete.html" "$SYNC_PAGE" <<'PY' || fail 'flat card fixture mutation failed'
+import os, sys
+from pathlib import Path
+page = Path(sys.argv[1]).read_text()
+needle = '<textarea name="a"></textarea>'
+assert needle in page
+Path(sys.argv[2]).write_text(page.replace(needle, os.environ['FRAGMENT'] + needle, 1))
+PY
+  if verify; then
+    printf 'verifier accepted unwanted form content: %s\n' "$fragment" >&2
+    flat_red=1
+  fi
+done
+[ "$flat_red" = 0 ] || fail 'flat card gates failed'
+pass 'cockpit verify: rejects nested cards and duplicate text inside an otherwise valid answer form'
+sync_page '<form id="answer-colour" data-lavish-question="demo-colour" onsubmit="return mikoSend(event, &quot;demo-colour&quot;)"><h3>Choose a colour</h3><p>The demo needs one colour.</p><label><input type="radio" name="a" value="blue">Old Blue copy</label><label><input type="radio" name="a" value="green">Old Green copy</label><input name="x"><button type="submit">Verstuur</button><span class="st" role="status"></span></form>'
+verify || fail "flat form failed verification: $(<"$TMP_ROOT/verify.out")"
+python3 -I - "$SYNC_PAGE" <<'PY' || fail 'host routing or one-copy answer rendering regressed'
+from pathlib import Path
+import sys
+page = Path(sys.argv[1]).read_text()
+assert page.count('The demo needs one colour.') == 1
+assert page.count('The page turns blue.') == page.count('The page turns green.') == 1
+assert 'Which colour?' not in page and '<b>ID</b>' not in page and 'Old Blue copy' not in page
+assert 'id="answer-colour" data-lavish-question="demo-colour" onsubmit="return mikoSend(event, &quot;demo-colour&quot;)"' in page
+assert '<label><input type="radio" name="a" value="blue"> <b>Blue</b>' in page
+assert '<label><input type="radio" name="a" value="green"> <b>Green</b>' in page
+assert '<input name="x"><button type="submit">Verstuur</button><span class="st" role="status"></span>' in page
+PY
+cp "$SYNC_PAGE" "$TMP_ROOT/flat.html"
+python3 -I "$TOOLS/goal_drive.py" --truth "$TRUTH" --page "$SYNC_PAGE" || fail 'second flat render failed'
+cmp -s "$SYNC_PAGE" "$TMP_ROOT/flat.html" || fail 'a second flat render changed the page'
+python3 -I - "$SYNC_PAGE" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+p.write_text(p.read_text().replace('</section>', '</section><div id="s1-doelen">Repeated goal overview</div>', 1))
+PY
+verify && fail 'repeated goal overview passed verification'
+grep -Fq 'section 1 must not repeat the goal overview' "$TMP_ROOT/verify.out" || fail 'no repeated goal overview finding'
+cp "$TMP_ROOT/complete.html" "$SYNC_PAGE"
+pass 'flat answers: one set of selectable options, original routing, repeatable render, no goal overview'
 if [ -n "${COCKPIT_TEST_SCREENSHOT_PAGE:-}" ]; then
   [ ! -L "$COCKPIT_TEST_SCREENSHOT_PAGE" ] || fail 'screenshot destination is a symlink'
   cp "$SYNC_PAGE" "$COCKPIT_TEST_SCREENSHOT_PAGE"
@@ -1135,7 +1179,7 @@ pass 'personal action: one owner card and answer, no default, independent work s
 # Fixed layout: exercise the public writer, renderer and verifier, not their source.
 layout_red=0
 layout_fail() { printf 'fixed layout regression: %s\n' "$*" >&2; layout_red=1; }
-for defect in first outside type title id context goal broken-goal options recommendation steps result duplicate answered priority noncaptain missing-later; do
+for defect in first outside type title visible-id context goal broken-goal options recommendation steps result duplicate answered priority noncaptain missing-later; do
   python3 -I - "$TMP_ROOT/complete.html" "$TMP_ROOT/fixed-$defect.html" "$defect" <<'PY'
 from pathlib import Path
 import re
@@ -1149,6 +1193,8 @@ elif defect == 'outside':
 elif defect in ('duplicate', 'answered'):
     key = 'demo-colour' if defect == 'duplicate' else 'demo-answered'
     page = page.replace('</section>', f'<p data-cockpit-captain="{key}">Unexpected</p></section>', 1)
+elif defect == 'visible-id':
+    page = page.replace('<p data-captain-field="goal">', '<p>ID demo-colour</p><p data-captain-field="goal">', 1)
 elif defect == 'broken-goal':
     page = page.replace('href="#doel-gamma"', 'href="#not-a-goal"', 1)
 elif defect == 'priority':
