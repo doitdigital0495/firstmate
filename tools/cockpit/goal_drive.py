@@ -409,8 +409,37 @@ def captain_entries(truth):
     return [(bucket, row) for bucket in CAPTAIN_BUCKETS for row in truth.get('section1', {}).get(bucket, [])]
 
 
-def missing_marker(name):
-    return f'<span class="fm-captain-missing">ONTBREEKT: {html.escape(name)}</span>'
+# Fixed card labels. New pages are always written in English (LABELS_EN); LABELS_NL is the pre-2026-11-28 wording,
+# kept only so --verify-page still accepts a page that has not been rebuilt yet. Data keys never change.
+LABELS_EN = {
+    'vraag': 'Question', 'taak': 'Task', 'purpose': 'Purpose', 'goal': 'Goal', 'no_goal': 'No goal',
+    'steps': 'Steps', 'result': 'Expected result', 'options': 'Options', 'recommended': 'Recommended',
+    'must': 'Must', 'can': 'Can', 'later': 'Later', 'none': 'No open questions or tasks',
+    'heading': '1. Your decisions', 'missing': 'MISSING',
+    'Title': 'Title', 'Purpose': 'Purpose', 'Steps': 'Steps', 'URL or click path': 'URL or click path',
+    'Expected result': 'Expected result', 'Options': 'Options', 'Effect per option': 'Effect per option',
+    'Recommendation': 'Recommendation',
+}
+LABELS_NL = {
+    'vraag': 'Vraag', 'taak': 'Taak', 'purpose': 'Waarvoor', 'goal': 'Doel', 'no_goal': 'Geen doel',
+    'steps': 'Stappen', 'result': 'Verwacht resultaat', 'options': 'Opties', 'recommended': 'Aanbevolen',
+    'must': 'Moet', 'can': 'Kan', 'later': 'Later', 'none': 'Geen open vragen of taken.',
+    'heading': '1. Vragen en taken voor jou', 'missing': 'ONTBREEKT',
+    'Title': 'Titel', 'Purpose': 'Waarvoor', 'Steps': 'Stappen', 'URL or click path': 'URL of klikpad',
+    'Expected result': 'Verwacht resultaat', 'Options': 'Opties', 'Effect per option': 'Gevolg per optie',
+    'Recommendation': 'Aanbeveling',
+}
+LEGACY_FIELDS = {LABELS_NL[en]: en for en in ('Title', 'Purpose', 'Steps', 'URL or click path', 'Expected result',
+                                              'Options', 'Effect per option', 'Recommendation')}
+
+
+def missing_names(names):
+    """Field names of a truth written before the label change are read as their English names."""
+    return {LEGACY_FIELDS.get(name, name) for name in names}
+
+
+def missing_marker(name, labels=LABELS_EN):
+    return f'<span class="fm-captain-missing">{labels["missing"]}: {html.escape(labels[name])}</span>'
 
 
 def captain_step(text):
@@ -442,7 +471,7 @@ def answer_control(node):
 
 
 def answer_form(form, row):
-    """Project host markup to controls; Vraag radio copy comes from the fixed card, not from the host."""
+    """Project host markup to controls; Question radio copy comes from the fixed card, not from the host."""
     attrs = {k: v for k, v in form.attrs.items()
              if k not in ('style', 'class', 'data-cockpit-captain', 'data-captain-controls')}
     radios, other = {}, []
@@ -475,50 +504,50 @@ def answer_form(form, row):
     return f'<form{html_attrs(attrs)} data-captain-controls>', radios, ''.join(other)
 
 
-def captain_card(row, form=None):
+def captain_card(row, form=None, labels=LABELS_EN):
     key = html.escape(row['key'], quote=True)
     kind = row['type']
-    missing = set(row['missing'])
+    missing = missing_names(row['missing'])
     about = row['about'] or (row['question'] if row['question'] != row['title'] else '')
-    context = ' '.join(filter(None, (html.escape(about), missing_marker('Waarvoor') if 'Waarvoor' in missing else '')))
+    context = ' '.join(filter(None, (html.escape(about), missing_marker('Purpose', labels) if 'Purpose' in missing else '')))
     opening, radios, controls = answer_form(form, row) if form is not None else ('', {}, '')
     goal = ', '.join(f'<a href="#doel-{html.escape(gid, quote=True)}">{html.escape(title)}</a>'
-                     for gid, title in row['goal_links'].items()) or 'Geen doel'
-    body = (f'<p data-captain-field="type">{"Taak" if kind == "taak" else "Vraag"}</p>'
-            f'<h3 data-captain-field="title">{html.escape(row["title"]) or missing_marker("Titel")}</h3>'
-            f'<p data-captain-field="context"><b>Waarvoor</b> {context}</p>'
-            f'<p data-captain-field="goal"><b>Doel</b> {goal}</p>')
+                     for gid, title in row['goal_links'].items()) or labels['no_goal']
+    body = (f'<p data-captain-field="type">{labels["taak" if kind == "taak" else "vraag"]}</p>'
+            f'<h3 data-captain-field="title">{html.escape(row["title"]) or missing_marker("Title", labels)}</h3>'
+            f'<p data-captain-field="context"><b>{labels["purpose"]}</b> {context}</p>'
+            f'<p data-captain-field="goal"><b>{labels["goal"]}</b> {goal}</p>')
     if kind == 'taak':
         items = ''.join(f'<li>{captain_step(text)}</li>' for texts in row['steps'].values() for text in texts)
-        notices = ' '.join(missing_marker(f) for f in ('Stappen', 'URL of klikpad') if f in missing)
-        body += f'<div data-captain-field="steps"><b>Stappen</b>{"<ol>" + items + "</ol>" if items else ""}{notices}</div>'
-        body += ('<p data-captain-field="result"><b>Verwacht resultaat</b> '
-                 + (html.escape(row['expected']) or missing_marker('Verwacht resultaat')) + '</p>')
+        notices = ' '.join(missing_marker(f, labels) for f in ('Steps', 'URL or click path') if f in missing)
+        body += f'<div data-captain-field="steps"><b>{labels["steps"]}</b>{"<ol>" + items + "</ol>" if items else ""}{notices}</div>'
+        body += (f'<p data-captain-field="result"><b>{labels["result"]}</b> '
+                 + (html.escape(row['expected']) or missing_marker('Expected result', labels)) + '</p>')
     if row.get('group') == 'other_projects':
         body += '<p class="fm-captain-group">Overige projecten</p>'
     body += opening
     if kind == 'vraag':
         items = ''
         for option in row['options']:
-            rec = ' <strong data-captain-field="recommendation">Aanbevolen</strong>' if option['value'] == row['recommendation'] else ''
-            text = f'<b>{html.escape(option["label"])}</b> · {html.escape(option["detail"]) or missing_marker("Gevolg per optie")}{rec}'
+            rec = f' <strong data-captain-field="recommendation">{labels["recommended"]}</strong>' if option['value'] == row['recommendation'] else ''
+            text = f'<b>{html.escape(option["label"])}</b> · {html.escape(option["detail"]) or missing_marker("Effect per option", labels)}{rec}'
             radio = radios.get(option['value'])
             items += '<li>' + (f'<label>{radio} {text}</label>' if radio else text) + '</li>'
-        notices = missing_marker('Opties') if 'Opties' in missing else ''
-        if 'Aanbeveling' in missing:
-            notices += f'<p data-captain-field="recommendation">{missing_marker("Aanbeveling")}</p>'
-        body += f'<div data-captain-field="options"><b>Opties</b>{"<ul>" + items + "</ul>" if items else ""}{notices}</div>'
+        notices = missing_marker('Options', labels) if 'Options' in missing else ''
+        if 'Recommendation' in missing:
+            notices += f'<p data-captain-field="recommendation">{missing_marker("Recommendation", labels)}</p>'
+        body += f'<div data-captain-field="options"><b>{labels["options"]}</b>{"<ul>" + items + "</ul>" if items else ""}{notices}</div>'
     if form is not None:
         body += controls + '</form>'
     return f'<article data-cockpit-captain="{key}" data-captain-type="{kind}">{body}</article>'
 
 
-def captain_section(truth, section_id, forms):
+def captain_section(truth, section_id, forms, labels=LABELS_EN):
     cards = defaultdict(list)
     for bucket, row in captain_entries(truth):
-        cards[bucket].append(captain_card(row, forms.get(row['key'])))
-    body = '<h2 id="fm-captain-title">1. Vragen en taken voor jou</h2>'
-    for bucket, label in zip(CAPTAIN_BUCKETS, ('Moet', 'Kan', 'Later')):
+        cards[bucket].append(captain_card(row, forms.get(row['key']), labels))
+    body = f'<h2 id="fm-captain-title">{labels["heading"]}</h2>'
+    for bucket, label in zip(CAPTAIN_BUCKETS, (labels['must'], labels['can'], labels['later'])):
         rows = ''.join(cards[bucket])
         if bucket == 'must':
             body += f'<div data-captain-priority="must"><h3>{label} ({len(cards[bucket])})</h3>{rows}</div>'
@@ -526,7 +555,7 @@ def captain_section(truth, section_id, forms):
             opened = ' open' if bucket == 'can' else ''
             body += f'<details data-captain-priority="{bucket}"{opened}><summary>{label} ({len(cards[bucket])})</summary>{rows}</details>'
     if not any(cards.values()):
-        body += '<p>Geen open vragen of taken.</p>'
+        body += f'<p>{labels["none"]}</p>'
     return (f'<section id="{html.escape(section_id)}" class="fm-captain" aria-labelledby="fm-captain-title">'
             f'{CAPTAIN_STYLE}{body}</section>')
 

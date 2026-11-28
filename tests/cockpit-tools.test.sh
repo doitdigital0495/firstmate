@@ -841,6 +841,35 @@ verify && fail 'repeated goal overview passed verification'
 grep -Fq 'section 1 must not repeat the goal overview' "$TMP_ROOT/verify.out" || fail 'no repeated goal overview finding'
 cp "$TMP_ROOT/complete.html" "$SYNC_PAGE"
 pass 'flat answers: one set of selectable options, original routing, repeatable render, no goal overview'
+# Card labels are English; a page still carrying the old Dutch labels is read as valid, never written.
+python3 -I - "$SYNC_PAGE" "$TMP_ROOT/legacy-dutch.html" <<'PY' || fail 'English card labels are not written or the Dutch fixture could not be built'
+from pathlib import Path
+import re
+import sys
+page = Path(sys.argv[1]).read_text()
+door = re.search(r'<section id="captain-door".*?</section>', page, re.S).group(0)
+for label in ('Question', 'Purpose', 'Goal', 'Options', 'Recommended', 'Must (', 'Can ('):
+    assert label in door, label
+assert '1. Your decisions' in door and 'data-captain-field="type">Question<' in door, door[:400]
+dutch = ('Vraag', 'Taak', 'Waarvoor', '<b>Doel</b>', 'Geen doel', 'Jouw beslissingen', 'Stappen', 'Opties', 'Aanbevolen',
+         'ONTBREEKT', 'Vragen en taken voor jou')
+assert not [w for w in dutch if re.search(rf'(?<![\w-]){w}(?![\w-])', re.sub(r'<style.*?</style>', '', door, flags=re.S))], 'a Dutch label is still written'
+legacy = door
+for new, old in (('>Question<', '>Vraag<'), ('>Task<', '>Taak<'), ('<b>Purpose</b>', '<b>Waarvoor</b>'),
+                 ('<b>Goal</b>', '<b>Doel</b>'), ('</b> No goal<', '</b> Geen doel<'), ('<b>Steps</b>', '<b>Stappen</b>'), ('<b>Options</b>', '<b>Opties</b>'),
+                 ('<b>Expected result</b>', '<b>Verwacht resultaat</b>'), ('>Recommended<', '>Aanbevolen<'),
+                 ('1. Your decisions', '1. Vragen en taken voor jou'), ('>Must (', '>Moet ('), ('>Can (', '>Kan ('),
+                 ('No open questions or tasks', 'Geen open vragen of taken.'), ('MISSING:', 'ONTBREEKT:')):
+    legacy = legacy.replace(new, old)
+assert legacy != door
+Path(sys.argv[2]).write_text(page.replace(door, legacy))
+PY
+cp "$SYNC_PAGE" "$TMP_ROOT/english.html"
+cp "$TMP_ROOT/legacy-dutch.html" "$SYNC_PAGE"
+verify || fail "a not yet rebuilt page with the old Dutch labels was rejected: $(cat "$TMP_ROOT/verify.out")"
+grep -Fq 'data-captain-field="type">Vraag<' "$SYNC_PAGE" || fail 'Dutch fixture lost its Dutch labels'
+cp "$TMP_ROOT/english.html" "$SYNC_PAGE"
+pass 'cockpit card labels: written in English; a page with the old Dutch labels still passes --verify-page until rebuilt'
 if [ -n "${COCKPIT_TEST_SCREENSHOT_PAGE:-}" ]; then
   [ ! -L "$COCKPIT_TEST_SCREENSHOT_PAGE" ] || fail 'screenshot destination is a symlink'
   cp "$SYNC_PAGE" "$COCKPIT_TEST_SCREENSHOT_PAGE"
@@ -1222,8 +1251,8 @@ if in_sync_home bash "$ROOT/bin/fm-goal.sh" start incomplete-goal --title 'Incom
   layout_fail 'goal writer accepted missing context'
 fi
 [ "$layout_red" = 0 ] || fail 'fixed layout gates failed'
-grep -Fq 'missing --context-file (about and purpose for Waarvoor)' "$TMP_ROOT/incomplete-hold.out" || fail 'hold did not name context'
-grep -Fq 'missing captain-card (about and purpose for Waarvoor)' "$TMP_ROOT/incomplete-goal.out" || fail 'goal did not name context'
+grep -Fq 'missing --context-file (about and purpose, shown as Purpose)' "$TMP_ROOT/incomplete-hold.out" || fail 'hold did not name context'
+grep -Fq 'missing captain-card (about and purpose, shown as Purpose)' "$TMP_ROOT/incomplete-goal.out" || fail 'goal did not name context'
 [ ! -e "$SYNC_HOME/state/goals/incomplete-goal.goal" ] || fail 'rejected goal exists'
 for field in about purpose options recommendation steps expected; do
   if [ "$field" = steps ] || [ "$field" = expected ]; then context="$TMP_ROOT/action-context.json"; else context="$TMP_ROOT/ctx.json"; fi
@@ -1247,10 +1276,10 @@ done
 in_sync_home bash "$ROOT/bin/fm-tasks-axi.sh" add pre-layout 'Original title' --repo demo >/dev/null
 in_sync_home bash "$ROOT/bin/fm-tasks-axi.sh" hold pre-layout --kind captain --reason 'Original reason' >/dev/null
 sync > "$TMP_ROOT/legacy-card.out" || fail 'legacy sync failed'
-grep -Fq 'MISMATCH incomplete-captain-card pre-layout: ONTBREEKT: Waarvoor' "$TMP_ROOT/legacy-card.out" || fail 'legacy mismatch went unreported'
+grep -Fq 'MISMATCH incomplete-captain-card pre-layout: MISSING: Purpose' "$TMP_ROOT/legacy-card.out" || fail 'legacy mismatch went unreported'
 sync_page ''
 verify || fail "legacy markers did not pass verification: $(<"$TMP_ROOT/verify.out")"
-grep -Fq 'Original reason <span class="fm-captain-missing">ONTBREEKT: Waarvoor</span>' "$SYNC_PAGE" || fail 'legacy reason or marker missing'
-pass 'fixed cockpit: valid Vraag and Taak; stale fields, broken links and misplaced/answered/duplicate cards blocked; incomplete writes refused; legacy markers visible'
+grep -Fq 'Original reason <span class="fm-captain-missing">MISSING: Purpose</span>' "$SYNC_PAGE" || fail 'legacy reason or marker missing'
+pass 'fixed cockpit: valid Question and Task; stale fields, broken links and misplaced/answered/duplicate cards blocked; incomplete writes refused; legacy markers visible'
 
 echo "all cockpit-tools tests passed"

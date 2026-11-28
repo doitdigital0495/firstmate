@@ -108,8 +108,8 @@ def fm_question_explanation_problem:
   else null end;
 # Authoring only: older contexts remain readable. A click path uses > separators.
 def fm_captain_card_problem:
-  if .about == null then "about (Waarvoor)"
-  elif .purpose == null then "purpose (Waarvoor)"
+  if .about == null then "about (shown as Purpose)"
+  elif .purpose == null then "purpose (shown as Purpose)"
   elif .action == true then
     if ((.steps // []) | length) == 0 then "steps (Stappen)"
     elif any(.steps[]; test("https?://[^[:space:]]+|[^>[:space:]][^>]*[[:space:]]>[[:space:]][^>]*[^>[:space:]]") | not)

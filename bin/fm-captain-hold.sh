@@ -127,8 +127,8 @@
 # purpose carries a link, backtick or GUID, naming that reader.
 # A context stored before this rule stays valid and answerable, and the live
 # board marks it as needing a plain-language explanation.
-# Fresh holds require complete context. A Vraag requires at least two options
-# and a recommendation. A Taak (`action: true`) instead requires `steps` (an
+# Fresh holds require complete context. A Question requires at least two options
+# and a recommendation. A Task (`action: true`) instead requires `steps` (an
 # ordered list, each with an HTTP(S) URL or named click path such as
 # `Demo > Organisation`) and `expected` (the result you should see).
 # An action cannot carry a recommendation or deadline default.
@@ -1424,7 +1424,7 @@ require_future_default_date() {  # <hold-set> <preserve> <shown-body>; reads QUE
 
 require_captain_card() {  # <normalized context>
   local problem
-  [ -n "$1" ] || fail 'missing --context-file (about and purpose for Waarvoor)'
+  [ -n "$1" ] || fail 'missing --context-file (about and purpose, shown as Purpose)'
   problem=$(jq -r -L "$SCRIPT_DIR" 'include "fm-captain-question-context";
     fm_captain_card_problem // ""' <<< "$1") || fail 'cannot validate captain card'
   [ -z "$problem" ] || fail "missing or incomplete captain card field: $problem"
