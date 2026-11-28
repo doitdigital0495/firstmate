@@ -258,8 +258,8 @@
 # Items with an inline spec also carry it as the `spec` object.
 # `start` and `edit` require `captain-card <item-id> <one-line JSON>` for each
 # new class=captain item. Use the display fields from fm-captain-hold.sh --help
-# (about, purpose, optional question, options and recommendation for Vraag,
-# or action:true with steps and expected for Taak). The item title is the
+# (about, purpose, optional question, options and recommendation for Question,
+# or action:true with steps and expected for Task). The item title is the
 # title, and its enclosing goal and item IDs supply the link and stable ID.
 # Retained captain items keep their existing card when omitted, including
 # legacy items without one. Export includes the authored `captain_card`.
@@ -2363,7 +2363,7 @@ _fm_goal_require_captain_cards() {  # [existing captain item IDs]
     [ "${FM_GOAL_ITEMS_CLASSES[$i]}" = captain ] && [ -z "${FM_GOAL_ITEMS_CARDS[$i]-}" ] || continue
     id=${FM_GOAL_ITEMS_IDS[$i]}; found=0
     for old in "$@"; do [ "$old" != "$id" ] || found=1; done
-    [ "$found" -eq 1 ] || { fm_goal_log "item $id: missing captain-card (about and purpose for Waarvoor)"; return 2; }
+    [ "$found" -eq 1 ] || { fm_goal_log "item $id: missing captain-card (about and purpose, shown as Purpose)"; return 2; }
   done
 }
 

@@ -63,7 +63,7 @@ truth JSON (schema fm-cockpit-truth.v1; no timestamps, so an unchanged world wri
                 options[{value,label,detail}], recommendation, blocks[], sources[], missing[]}
     Taak adds  steps:{record key:[authored steps in order]}, expected
     group      optional other_projects label, within its normal priority bucket
-    missing    legacy field labels: rendered explicitly as ONTBREEKT and reported as MISMATCH
+    missing    legacy field names (English): rendered explicitly as MISSING and reported as MISMATCH
   out_of_scope number of holds and decisions left out by --scope or goal selection
   budget_lines[] one lean-memory line per home this cockpit shows, placed by the same --scope rule as captain
                entries (the goal home only when the scope names main; a secondmate when the scope names it or
@@ -80,14 +80,16 @@ truth JSON (schema fm-cockpit-truth.v1; no timestamps, so an unchanged world wri
 Page contract checked by --verify-page:
   - section 1 is first and contains only the open captain cards, ordered must, can, later;
     each stable key has one flat card, with the key kept out of the visible text
-  - Vraag/Taak cards show type, title, one Waarvoor paragraph and Doel, then choices
+  - Question/Task cards show type, title, one Purpose paragraph and Goal, then choices
     with consequences and a marked recommendation, or numbered steps and expected result
   - a host answer form belongs directly inside its matching card and contributes controls,
     not a second copy of the question, options or context
   - a goal link resolves exactly once to a visible same-page goal card; unscoped goal
     references for Other Projects do not change the scoped goal views or counts
   - missing, out-of-order or stale fields, keyed content outside section 1 and answered or
-    duplicate cards block publish; only truth-declared legacy ONTBREEKT markers are accepted
+    duplicate cards block publish; only truth-declared legacy MISSING markers are accepted;
+    a page still carrying the old Dutch labels (Vraag, Taak, Waarvoor, Doel, ONTBREEKT) is read as valid until it is
+    rebuilt, and every rebuild writes English
   - the goal cards, drive KPI, per-goal KPI lines and all ring counts match the scoped truth.
     The lines show drive readiness separately from done/total, startable, running, waiting and waits on you.
     A pace marker is checked for presence only: its numbers are a clock sample that every sync renews.
@@ -126,7 +128,7 @@ import time
 
 # The shell entry point uses Python isolated mode, which omits the script directory.
 sys.path.append(str(Path(__file__).resolve().parent))
-from goal_drive import (CAPTAIN_BUCKETS, DECISION_SECTIONS, PAGE_CONTROL, TRUTH_SCHEMA, GoalPage, Node,
+from goal_drive import (CAPTAIN_BUCKETS, DECISION_SECTIONS, LABELS_NL, PAGE_CONTROL, TRUTH_SCHEMA, GoalPage, Node,
                         captain_entries, captain_goal_refs, captain_section, truth_path, verify_goal_views)
 
 
@@ -685,24 +687,24 @@ def captain_fields(row, context, *, task=False, fallback=''):
 def missing_captain_fields(row):
     missing = []
     if not row['title']:
-        missing.append('Titel')
+        missing.append('Title')
     if not row.get('has_context'):
-        missing.append('Waarvoor')
+        missing.append('Purpose')
     if row['type'] == 'taak':
         steps = [s for texts in row['steps'].values() for s in texts]
         if not steps:
-            missing.append('Stappen')
+            missing.append('Steps')
         elif not all(re.search(r'https?://\S+|\S\s+>\s+\S', step) for step in steps):
-            missing.append('URL of klikpad')
+            missing.append('URL or click path')
         if not row.get('expected'):
-            missing.append('Verwacht resultaat')
+            missing.append('Expected result')
     else:
         if len(row['options']) < 2 or any(not option['label'] or not option['value'] for option in row['options']):
-            missing.append('Opties')
+            missing.append('Options')
         if any(not option['detail'] for option in row['options']):
-            missing.append('Gevolg per optie')
+            missing.append('Effect per option')
         if row['recommendation'] not in {option['value'] for option in row['options']}:
-            missing.append('Aanbeveling')
+            missing.append('Recommendation')
     return missing
 
 
@@ -903,7 +905,7 @@ def captain_list(goals, dropped, homes, scope, sm_projects, decisions, extra_wai
         if e.pop('other_project', False):
             e['group'] = 'other_projects'
         e['missing'] = missing_captain_fields(e)
-        mismatches.extend({'key': e['key'], 'kind': 'incomplete-captain-card', 'text': f'ONTBREEKT: {field}'}
+        mismatches.extend({'key': e['key'], 'kind': 'incomplete-captain-card', 'text': f'MISSING: {field}'}
                           for field in e['missing'])
         section[row['bucket']].append(e)
     return section, mismatches, skipped
@@ -1182,7 +1184,7 @@ def verify_captain_section(truth, parsed, sections, ignore):
             found_link = (cards.get(key), '#' + ident) in links
             if (not found_link or len(targets) != 1 or not targets[0].visible
                     or targets[0].tag not in ('article', 'div', 'section') or targets[0].ancestor(lambda a: a is door)):
-                problems.append(f'broken Doel link for {key}: #{ident}')
+                problems.append(f'broken Goal link for {key}: #{ident}')
     for gid, title in captain_goal_refs(truth).items():
         targets = parsed.by_id['doel-' + gid]
         if (len(targets) != 1 or targets[0].text() != title or not targets[0].parent
@@ -1193,7 +1195,9 @@ def verify_captain_section(truth, parsed, sections, ignore):
         model = GoalPage(captain_section(truth, door.id, forms))
     except ValueError as exc:
         return problems + [str(exc)]
-    if door.signature() != model.nodes[0].signature():
+    # A page not yet rebuilt since the English label change still carries the Dutch labels; read it, never write it.
+    legacy = GoalPage(captain_section(truth, door.id, forms, LABELS_NL))
+    if door.signature() != model.nodes[0].signature() and door.signature() != legacy.nodes[0].signature():
         problems.append('section 1 has missing, stale or out-of-order captain card fields or content')
         for node in model.nodes:
             key = node.attrs.get('data-cockpit-captain')
