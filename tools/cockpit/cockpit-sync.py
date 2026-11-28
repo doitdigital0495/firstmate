@@ -79,9 +79,11 @@ truth JSON (schema fm-cockpit-truth.v1; no timestamps, so an unchanged world wri
 
 Page contract checked by --verify-page:
   - section 1 is first and contains only the open captain cards, ordered must, can, later;
-    each stable key appears once and a host answer form belongs inside its matching card
-  - Vraag/Taak cards use the fixed type, title, Waarvoor, Doel and ID fields, then choices
+    each stable key has one flat card, with the key kept out of the visible text
+  - Vraag/Taak cards show type, title, one Waarvoor paragraph and Doel, then choices
     with consequences and a marked recommendation, or numbered steps and expected result
+  - a host answer form belongs directly inside its matching card and contributes controls,
+    not a second copy of the question, options or context
   - a goal link resolves exactly once to a visible same-page goal card; unscoped goal
     references for Other Projects do not change the scoped goal views or counts
   - missing, out-of-order or stale fields, keyed content outside section 1 and answered or
@@ -124,7 +126,7 @@ import time
 
 # The shell entry point uses Python isolated mode, which omits the script directory.
 sys.path.append(str(Path(__file__).resolve().parent))
-from goal_drive import (CAPTAIN_BUCKETS, DECISION_SECTIONS, TRUTH_SCHEMA, GoalPage, Node,
+from goal_drive import (CAPTAIN_BUCKETS, DECISION_SECTIONS, PAGE_CONTROL, TRUTH_SCHEMA, GoalPage, Node,
                         captain_entries, captain_goal_refs, captain_section, truth_path, verify_goal_views)
 
 
@@ -1135,8 +1137,9 @@ def verify_captain_section(truth, parsed, sections, ignore):
     expected = {row['key']: (bucket, row) for bucket, row in entries}
     if len(expected) != len(entries):
         problems.append('duplicate captain card key in truth')
-    cards, form_counts, form_wrappers = {}, {}, set()
-    links = set()
+    cards, forms, links = {}, {}, set()
+    if parsed.by_id['s1-doelen']:
+        problems.append('section 1 must not repeat the goal overview')
     for n in parsed.nodes:
         parent = n.parent
         if (n.tag == 'a' and n.visible and parent and parent.parent
@@ -1163,15 +1166,13 @@ def verify_captain_section(truth, parsed, sections, ignore):
             if not actual:
                 problems.append(f'answered or unknown question still listed: {question}')
                 continue
-            wrapper = n.parent
-            card = wrapper.parent if wrapper else None
-            form_counts[actual] = form_counts.get(actual, 0) + 1
-            if (n.tag == 'form' and n.visible and card and card.attrs.get('data-cockpit-captain') == actual
-                    and 'data-captain-controls' in wrapper.attrs and wrapper.parts == [n]):
-                form_wrappers.add(wrapper)
+            if actual in forms:
+                problems.append(f'answer form listed more than once: {actual}')
+            elif (n.tag == 'form' and n.visible and parent and parent.attrs.get('data-cockpit-captain') == actual
+                  and 'data-captain-controls' in n.attrs):
+                forms[actual] = n
             else:
-                problems.append(f'answer form must be inside its own captain card: {question}')
-    problems.extend(f'answer form listed more than once: {key}' for key, count in form_counts.items() if count > 1)
+                problems.append(f'answer form must be directly inside its own captain card: {question}')
     for key, (bucket, row) in expected.items():
         if key not in cards:
             problems.append(f'missing captain item ({bucket}): {key} - {row["title"]}')
@@ -1188,17 +1189,16 @@ def verify_captain_section(truth, parsed, sections, ignore):
                 or targets[0].parent.id != 'fm-captain-goal-refs'):
             problems.append(f'missing or stale captain goal reference: {gid}')
 
-    def signature(node):
-        return node.tag, node.attrs, [signature(p) if isinstance(p, Node) else p.strip() for p in node.parts
-                                     if (p not in form_wrappers if isinstance(p, Node) else p.strip())]
-
-    model = GoalPage(captain_section(truth, door.id, {}))
-    if signature(door) != signature(model.nodes[0]):
+    try:
+        model = GoalPage(captain_section(truth, door.id, forms))
+    except ValueError as exc:
+        return problems + [str(exc)]
+    if door.signature() != model.nodes[0].signature():
         problems.append('section 1 has missing, stale or out-of-order captain card fields or content')
         for node in model.nodes:
             key = node.attrs.get('data-cockpit-captain')
-            if key in cards and signature(cards[key]) != signature(node):
-                problems.append(f'missing or stale captain card fields: {key}')
+            if key in cards and cards[key].signature() != node.signature():
+                problems.append(f'missing, stale or duplicate captain card content: {key}')
     return problems
 
 
@@ -1243,7 +1243,7 @@ def main(argv=None):
                 raise SyncError(f'{out} is not a {SCHEMA} file')
             problems = verify_page(args.verify_page.read_text(encoding='utf-8'), truth,
                                    args.section or DECISION_SECTIONS,
-                                   [r'^goal\.drive\.', r'^(ververs|refresh)', *(args.ignore_question or [])])
+                                   [PAGE_CONTROL.pattern, *(args.ignore_question or [])])
             for problem in problems:
                 print('STALE: ' + problem)
             print(f'cockpit verify: {len(problems)} problem(s)')

@@ -368,23 +368,34 @@ def truth_path(home, scope):
 DECISION_SECTIONS = ('captain-door', 'beslissingen')
 OTHER_PROJECTS = 'overige-projecten'
 CAPTAIN_BUCKETS = ('must', 'can', 'later')
-PAGE_CONTROL = re.compile(r'^(?:goal\.drive\.|ververs|refresh)', re.I)
+PAGE_CONTROL = re.compile(r'^(?:goal\.drive\.|ververs|refresh|miko-board-refresh$)', re.I)
 CAPTAIN_STYLE = '''<style>
 .fm-captain { box-sizing:border-box; width:100%; max-width:48rem; margin:0 auto 1rem; padding:clamp(.75rem,3vw,1.5rem);
-  background:#0f131a; color:#f1f4fa; color-scheme:dark; font:1rem/1.5 system-ui,sans-serif; overflow-wrap:anywhere; }
+  background:transparent; border:0; box-shadow:none;
+  color:#f1f4fa; color-scheme:dark; font:1rem/1.45 system-ui,sans-serif; overflow-wrap:anywhere; }
 .fm-captain :is(h1,h2,h3,p,ol,ul) { margin:0; }
 .fm-captain > h2 { font-size:clamp(1.4rem,5vw,2rem); margin-bottom:.75rem; }
-.fm-captain > [data-captain-priority] { margin-top:.9rem; }
+.fm-captain > [data-captain-priority] { margin:.9rem 0 0; padding:0; background:transparent; border:0; box-shadow:none; }
 .fm-captain :is(summary,h3) { font-weight:700; cursor:inherit; }
 .fm-captain summary { cursor:pointer; padding:.45rem 0; }
-.fm-captain article { --badge:#b5a1ff; display:grid; gap:.65rem; min-width:0; margin:.55rem 0;
+.fm-captain article { --badge:#b5a1ff; display:grid; grid-template-columns:auto minmax(0,1fr);
+  align-items:start; gap:.5rem .65rem; min-width:0; margin:.55rem 0;
   padding:clamp(.85rem,3vw,1.15rem); border:1px solid #3a4658; border-inline-start:4px solid var(--badge);
   border-radius:.75rem; background:#1a2330; color:#f1f4fa; text-align:start; }
+.fm-captain article > :not([data-captain-field=type],[data-captain-field=title]) { grid-column:1 / -1; }
 .fm-captain article[data-captain-type=taak] { --badge:#77dfbe; }
 .fm-captain article h3 { font-size:1.15rem; color:#f1f4fa; }
 .fm-captain [data-captain-field=type] { width:fit-content; padding:.1rem .55rem; border-radius:1rem;
   border:1px solid var(--badge); color:var(--badge); font-size:.82rem; font-weight:700; }
-.fm-captain [data-captain-field=id] { color:#bcc8d8; font-size:.82rem; }
+.fm-captain [data-captain-controls] { display:grid; gap:.45rem; margin:0; min-width:0; }
+.fm-captain [data-captain-controls] label { cursor:pointer; }
+.fm-captain [data-captain-controls] ul:has(label) { list-style:none; padding:0; }
+.fm-captain [data-captain-controls] :is(input:not([type=radio]):not([type=checkbox]),select,textarea) {
+  box-sizing:border-box; min-width:0; max-width:100%; padding:.45rem .6rem; border:1px solid #536178;
+  border-radius:.35rem; background:#0f131a; color:#f1f4fa; font:inherit; }
+.fm-captain [data-captain-controls] button { justify-self:start; padding:.45rem .9rem; border:0;
+  border-radius:.35rem; background:#ffd166; color:#111; font:inherit; font-weight:700; cursor:pointer; }
+.fm-captain [data-captain-controls] .st:empty { display:none; }
 .fm-captain .fm-captain-group { color:#bcc8d8; font-size:.85rem; }
 .fm-captain a { color:#9dd5ff; text-decoration:underline; }
 .fm-captain :is(ul,ol) { padding-inline-start:1.35rem; }
@@ -411,48 +422,102 @@ def captain_step(text):
     return ''.join(part if i % 2 else html.escape(part) for i, part in enumerate(chunks))
 
 
-def captain_card(row, forms=''):
+def html_attrs(attrs):
+    return ''.join(' ' + name + (f'="{html.escape(value, quote=True)}"' if value is not None else '')
+                   for name, value in attrs.items())
+
+
+def answer_control(node):
+    """Keep control attributes, values, and widget text, but not surrounding host prose."""
+    start = f'<{node.tag}{html_attrs(node.attrs)}>'
+    if node.tag in VOID:
+        return start
+    if node.tag == 'select':
+        body = ''.join(answer_control(p) for p in node.parts if isinstance(p, Node) and p.tag in ('option', 'optgroup'))
+    elif node.tag == 'optgroup':
+        body = ''.join(answer_control(p) for p in node.parts if isinstance(p, Node) and p.tag == 'option')
+    else:
+        body = html.escape(node.text())
+    return start + body + f'</{node.tag}>'
+
+
+def answer_form(form, row):
+    """Project host markup to controls; Vraag radio copy comes from the fixed card, not from the host."""
+    attrs = {k: v for k, v in form.attrs.items()
+             if k not in ('style', 'class', 'data-cockpit-captain', 'data-captain-controls')}
+    radios, other = {}, []
+
+    def collect(node):
+        if node.tag == 'input' and node.attrs.get('type') == 'radio':
+            if row['type'] == 'vraag' and row['options']:
+                value = node.attrs.get('value')
+                if value in radios:
+                    raise ValueError(f'duplicate answer value for {row["key"]}: {value}')
+                radios[value] = answer_control(node)
+            else:
+                label = node.ancestor(lambda n: n.tag == 'label' or n is form)
+                text = label.text().strip() if label is not form else node.attrs.get('aria-label') or node.attrs.get('value') or ''
+                other.append(f'<label>{answer_control(node)} {html.escape(text)}</label>')
+        elif node.tag in ('input', 'select', 'textarea', 'button'):
+            other.append(answer_control(node))
+        elif 'st' in node.classes:
+            other.append(f'<span{html_attrs(node.attrs)}></span>')
+        elif node.visible and node.tag != 'form':
+            for child in node.parts:
+                if isinstance(child, Node):
+                    collect(child)
+
+    for child in form.parts:
+        if isinstance(child, Node):
+            collect(child)
+    if radios and radios.keys() != {o['value'] for o in row['options']}:
+        raise ValueError(f'answer values differ from the choices for {row["key"]}')
+    return f'<form{html_attrs(attrs)} data-captain-controls>', radios, ''.join(other)
+
+
+def captain_card(row, form=None):
     key = html.escape(row['key'], quote=True)
     kind = row['type']
     missing = set(row['missing'])
-    context = ' '.join(filter(None, (html.escape(row['about']), missing_marker('Waarvoor') if 'Waarvoor' in missing else '')))
+    about = row['about'] or (row['question'] if row['question'] != row['title'] else '')
+    context = ' '.join(filter(None, (html.escape(about), missing_marker('Waarvoor') if 'Waarvoor' in missing else '')))
+    opening, radios, controls = answer_form(form, row) if form is not None else ('', {}, '')
     goal = ', '.join(f'<a href="#doel-{html.escape(gid, quote=True)}">{html.escape(title)}</a>'
                      for gid, title in row['goal_links'].items()) or 'Geen doel'
     body = (f'<p data-captain-field="type">{"Taak" if kind == "taak" else "Vraag"}</p>'
             f'<h3 data-captain-field="title">{html.escape(row["title"]) or missing_marker("Titel")}</h3>'
             f'<p data-captain-field="context"><b>Waarvoor</b> {context}</p>'
-            f'<p data-captain-field="goal"><b>Doel</b> {goal}</p>'
-            f'<p data-captain-field="id"><b>ID</b> <code>{key}</code></p>')
+            f'<p data-captain-field="goal"><b>Doel</b> {goal}</p>')
     if kind == 'taak':
         items = ''.join(f'<li>{captain_step(text)}</li>' for texts in row['steps'].values() for text in texts)
         notices = ' '.join(missing_marker(f) for f in ('Stappen', 'URL of klikpad') if f in missing)
         body += f'<div data-captain-field="steps"><b>Stappen</b>{"<ol>" + items + "</ol>" if items else ""}{notices}</div>'
         body += ('<p data-captain-field="result"><b>Verwacht resultaat</b> '
                  + (html.escape(row['expected']) or missing_marker('Verwacht resultaat')) + '</p>')
-    else:
-        if row['question'] and row['question'] != row['title']:
-            body += f'<p data-captain-field="question">{html.escape(row["question"])}</p>'
+    if row.get('group') == 'other_projects':
+        body += '<p class="fm-captain-group">Overige projecten</p>'
+    body += opening
+    if kind == 'vraag':
         items = ''
         for option in row['options']:
-            rec = '<strong data-captain-field="recommendation">Aanbevolen</strong> ' if option['value'] == row['recommendation'] else ''
-            items += (f'<li><b>{html.escape(option["label"])}</b> {rec}'
-                      f'{html.escape(option["detail"]) or missing_marker("Gevolg per optie")}</li>')
-        notices = (missing_marker('Opties') if 'Opties' in missing else '')
+            rec = ' <strong data-captain-field="recommendation">Aanbevolen</strong>' if option['value'] == row['recommendation'] else ''
+            text = f'<b>{html.escape(option["label"])}</b> · {html.escape(option["detail"]) or missing_marker("Gevolg per optie")}{rec}'
+            radio = radios.get(option['value'])
+            items += '<li>' + (f'<label>{radio} {text}</label>' if radio else text) + '</li>'
+        notices = missing_marker('Opties') if 'Opties' in missing else ''
         if 'Aanbeveling' in missing:
             notices += f'<p data-captain-field="recommendation">{missing_marker("Aanbeveling")}</p>'
         body += f'<div data-captain-field="options"><b>Opties</b>{"<ul>" + items + "</ul>" if items else ""}{notices}</div>'
-    if row.get('group') == 'other_projects':
-        body += '<p class="fm-captain-group">Overige projecten</p>'
-    if forms:
-        body += f'<div data-captain-controls>{forms}</div>'
+    if form is not None:
+        body += controls + '</form>'
     return f'<article data-cockpit-captain="{key}" data-captain-type="{kind}">{body}</article>'
 
 
 def captain_section(truth, section_id, forms):
     cards = defaultdict(list)
     for bucket, row in captain_entries(truth):
-        cards[bucket].append(captain_card(row, forms.get(row['key'], '')))
-    body = '<h2>1. Vragen en taken voor jou</h2>'
+        cards[bucket].append(captain_card(row, forms.get(row['key'])))
+    body = '<h2 id="fm-captain-title">1. Vragen en taken voor jou</h2>'
     for bucket, label in zip(CAPTAIN_BUCKETS, ('Moet', 'Kan', 'Later')):
         rows = ''.join(cards[bucket])
         if bucket == 'must':
@@ -462,7 +527,8 @@ def captain_section(truth, section_id, forms):
             body += f'<details data-captain-priority="{bucket}"{opened}><summary>{label} ({len(cards[bucket])})</summary>{rows}</details>'
     if not any(cards.values()):
         body += '<p>Geen open vragen of taken.</p>'
-    return f'<section id="{html.escape(section_id)}" class="fm-captain">{CAPTAIN_STYLE}{body}</section>'
+    return (f'<section id="{html.escape(section_id)}" class="fm-captain" aria-labelledby="fm-captain-title">'
+            f'{CAPTAIN_STYLE}{body}</section>')
 
 
 def captain_goal_refs(truth):
@@ -478,7 +544,7 @@ def render_captain_steps(page, truth):
     sections = [n for n in sections if not n.ancestor(section_set.__contains__)]
     section_id = next((n.id for n in sections if n.id in DECISION_SECTIONS), DECISION_SECTIONS[0])
     owners = {key: row['key'] for _, row in captain_entries(truth) for key in [row['key'], *row['aliases']]}
-    forms, controls, scripts = defaultdict(list), [], []
+    forms, controls, scripts = {}, [], []
     for node in parsed.nodes:
         if node.tag == 'script' and node.close is not None and node.ancestor(section_set.__contains__):
             # The host's answer handler (e.g. mikoSend) often lives in the old section; the kept forms call it.
@@ -487,11 +553,13 @@ def render_captain_steps(page, truth):
         if node.tag != 'form' or not node.visible or node.close is None or not node.ancestor(section_set.__contains__):
             continue
         key = node.attrs.get('data-lavish-question') or ''
-        fragment = page[node.start:page.index('>', node.close) + 1]
         if key in owners:
-            forms[owners[key]].append(fragment)
+            actual = owners[key]
+            if actual in forms:
+                raise ValueError(f'answer form listed more than once: {actual}')
+            forms[actual] = node
         elif PAGE_CONTROL.search(key):
-            controls.append(fragment)
+            controls.append(page[node.start:page.index('>', node.close) + 1])
     old_refs = [n for n in parsed.by_id['fm-captain-goal-refs'] if n.close is not None]
     for node in sorted(sections + old_refs, key=lambda n: n.start, reverse=True):
         page = page[:node.start] + page[page.index('>', node.close) + 1:]
@@ -508,8 +576,7 @@ def render_captain_steps(page, truth):
         ref_at = container.close if container and container.close is not None else len(page)
         page = page[:ref_at] + generated('<section id="fm-captain-goal-refs"><h2>Doelen van overige projecten</h2>'
                                          + cards + '</section>') + page[ref_at:]
-    inline_forms = {key: ''.join(values) for key, values in forms.items()}
-    return page[:at] + captain_section(truth, section_id, inline_forms) + ''.join(controls) + ''.join(scripts) + page[at:]
+    return page[:at] + captain_section(truth, section_id, forms) + ''.join(controls) + ''.join(scripts) + page[at:]
 
 
 def heading_end(page, parsed):
