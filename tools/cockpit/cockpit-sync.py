@@ -79,6 +79,8 @@ truth JSON (schema fm-cockpit-truth.v1; no timestamps, so an unchanged world wri
 
 Page contract checked by --verify-page:
   - section 1 is first and contains only the open captain cards, ordered must, can, later;
+    captain goal items are omitted while an item: or external: wait or an after dependency
+    names an unfinished non-captain item in the same goal;
     each stable key has one flat card, with the key kept out of the visible text
   - Question/Task cards show type, title, one Purpose paragraph and Goal, then choices
     with consequences and a marked recommendation, or numbered steps and expected result
@@ -395,13 +397,21 @@ def export_goals(goal_home, ids, also_ids, exclude, scope, mates, state=None, *,
 
 def waiting_goal_items(goals):
     for goal in goals:
+        agent_open = {item['id'] for item in goal['items']
+                      if item['class'] != 'captain' and item.get('status', item['state']) not in CLOSED}
         for item in goal['items']:
             if item['state'] in CLOSED:
                 continue
             wait = item.get('wait_on') or ''
+            kind, _, target = wait.partition(':')
             explicit = item['state'] == 'waiting' and wait.startswith('captain:')
-            if item['class'] == 'captain' or explicit:
-                yield f'{goal["id"]}/{item["id"]}', goal, item, wait[8:] if explicit else None
+            if item['class'] == 'captain':
+                if ((kind in ('item', 'external') and target in agent_open)
+                        or not agent_open.isdisjoint(item.get('after') or [])):
+                    continue
+            elif not explicit:
+                continue
+            yield f'{goal["id"]}/{item["id"]}', goal, item, target if explicit else None
 
 
 def coverage_paths(home, state):

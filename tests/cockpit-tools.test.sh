@@ -1205,6 +1205,46 @@ jq -e '([.section1[][]] | length == 0) and any(.goals[].items[]; .id == "triage"
   "$TRUTH" >/dev/null || fail 'the single answer did not retire the card and unblock triage'
 pass 'personal action: one owner card and answer, no default, independent work starts, explicit result clears only its gates'
 
+# Section 1 must not send the captain to work an agent has not yet made ready.
+SYNC_HOME="$TMP_ROOT/agent-gates-home"
+mkdir -p "$SYNC_HOME/state" "$SYNC_HOME/data"
+printf '%s\n' \
+  'item [id=build] [owner=main]: Build the preview' \
+  'item [id=ready] [owner=captain] [class=captain]: Read the brief' \
+  'item [id=by-item] [owner=captain] [class=captain]: Rate the preview' \
+  'item [id=by-external] [owner=captain] [class=captain]: Promote the preview' \
+  'item [id=by-after] [owner=captain] [class=captain] [after=ready,build]: Test the preview' \
+  'item [id=by-captain-item] [owner=captain] [class=captain] [after=ready]: Review after reading' \
+  'item [id=by-captain-key] [owner=captain] [class=captain]: Give feedback' > "$TMP_ROOT/agent-gates-items"
+for id in ready by-item by-external by-after by-captain-item by-captain-key; do
+  add_demo_card "$TMP_ROOT/agent-gates-items" "$id"
+done
+agent_gate() { in_sync_home bash "$ROOT/bin/fm-goal.sh" "$@"; }
+agent_gate start demo-gates --title 'Preview review' --done-when 'Preview verified' \
+  --named-by 'verify preview' --plan plan.md --items-file "$TMP_ROOT/agent-gates-items" >/dev/null || fail 'could not start demo-gates'
+for pair in by-item:item:build by-external:external:build by-captain-item:item:ready by-captain-key:captain:feedback; do
+  agent_gate mark demo-gates "${pair%%:*}" waiting --on "${pair#*:}" -- 'fixture dependency' >/dev/null || fail "could not set $pair"
+done
+sync > "$TMP_ROOT/gates-sync.out" 2>&1 || fail "agent gates sync failed: $(<"$TMP_ROOT/gates-sync.out")"
+GATES_PAGE="$TMP_ROOT/agent-gates.html"
+printf '%s\n' '<section id="captain-door"></section><h2 id="doelen">Doelen</h2>' > "$GATES_PAGE"
+python3 -I "$TOOLS/goal_drive.py" --truth "$TRUTH" --page "$GATES_PAGE" || fail 'agent gates page did not render'
+for id in by-item by-external by-after; do
+  if grep -Fq "data-cockpit-captain=\"demo-gates/$id\"" "$GATES_PAGE"; then fail "agent-gated card shown: $id"; fi
+  grep -Fq "data-fm-goal-item=\"demo-gates/$id\"" "$GATES_PAGE" || fail "agent-gated item missing from goal view: $id"
+done
+for id in ready by-captain-item by-captain-key; do
+  grep -Fq "data-cockpit-captain=\"demo-gates/$id\"" "$GATES_PAGE" || fail "captain-ready card missing: $id"
+done
+for state in 'done' dropped; do
+  note='agent prerequisite dropped'
+  if [ "$state" = 'done' ]; then note='landed via https://github.com/demo/repo/pull/7'; fi
+  agent_gate mark demo-gates build "$state" -- "$note" >/dev/null || fail "could not mark build $state"
+  sync > "$TMP_ROOT/gates-sync.out" 2>&1 || fail "agent gates sync failed: $(<"$TMP_ROOT/gates-sync.out")"
+  jq -e '[.section1[][].key] | length == 6' "$TRUTH" >/dev/null || fail "$state agent prerequisite still hides a captain card"
+done
+pass 'cockpit section 1: agent-gated cards hide until done or dropped; captain-ready cards and goal views remain'
+
 # Fixed layout: exercise the public writer, renderer and verifier, not their source.
 layout_red=0
 layout_fail() { printf 'fixed layout regression: %s\n' "$*" >&2; layout_red=1; }
