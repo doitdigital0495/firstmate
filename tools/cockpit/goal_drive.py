@@ -15,6 +15,7 @@ import re
 import stat
 import subprocess
 import tempfile
+import time
 
 
 TRUTH_SCHEMA = 'fm-cockpit-truth.v1'
@@ -28,19 +29,25 @@ STATUSES = {
     'open-captain': ('Aan jou', '#d8a8ff'),
     'dropped': ('Vervallen', '#858892'),
 }
+LATER_FOR_YOU = 'Later for you'
 ATTRIBUTE = re.compile(r' data-fm-goal-drive="(?:on|off)"(?=>)|'
                        r' data-fm-goal-status="(?:' + '|'.join(STATUSES) + r')"(?=>)')
 STYLE = '''<style>
 [data-fm-goal-drive="off"], .fm-goal-kpi-off { filter: grayscale(1); }
 #fm-goal-kpis, #fm-budget-lines { list-style:none; margin:4px 0 8px; padding:0; }
-#fm-goal-kpis > li, #fm-budget-lines > li { display:flex; flex-wrap:wrap; align-items:baseline; gap:4px 8px; margin:0 0 4px;
+#fm-goal-kpis { display:flex; flex-wrap:wrap; justify-content:center; gap:1rem; }
+#fm-goal-kpis > li { flex:0 1 13rem; min-inline-size:0; display:grid; align-content:end; justify-items:center;
+    gap:.45rem; margin:0; color:#f2f4f8; text-align:center; }
+.fm-goal-kpi-title { max-inline-size:100%; color:inherit; font-weight:700; overflow-wrap:anywhere; }
+.fm-goal-kpi-circle { box-sizing:border-box; inline-size:100%; aspect-ratio:1; display:grid;
+    align-content:center; gap:.35rem; padding:13%; border:2px solid #546074;
+    border-radius:50%; background:#141821; }
+.fm-goal-kpi-metrics { display:flex; flex-wrap:wrap; justify-content:center; gap:.15rem .5rem; font-size:.75rem; }
+.fm-goal-kpi-metrics > span { color:var(--fm-goal-color); }
+.fm-goal-kpi-metrics > [data-fm-goal-status="done"] { flex-basis:100%; font-size:1.125rem; font-weight:700; }
+#fm-budget-lines > li { display:flex; flex-wrap:wrap; align-items:baseline; gap:4px 8px; margin:0 0 4px;
     border:1px solid #465369; border-radius:6px; padding:3px 6px; background:#141821;
     color:#f2f4f8; font-size:.875rem; }
-.fm-goal-kpi-title { flex:1 1 8rem; min-inline-size:0; color:inherit;
-    white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-.fm-goal-kpi-metrics { flex:none; max-inline-size:75%; display:flex; flex-wrap:wrap;
-    gap:2px 4px; font-size:.75rem; }
-.fm-goal-kpi-metrics > span { white-space:nowrap; color:var(--fm-goal-color); }
 .fm-budget-home { flex:0 1 auto; font-weight:700; }
 .fm-budget-metrics { flex:1 1 auto; min-inline-size:0; display:flex; flex-wrap:wrap; gap:2px 8px; font-size:.75rem; color:#d4dbe7; }
 .fm-budget-metrics > span { white-space:nowrap; }
@@ -53,9 +60,6 @@ STYLE = '''<style>
 p.fm-goal-pace { display:table; background:#141821; border-radius:4px; margin:4px 0; padding:2px 4px; }
 @media (max-width:640px) {
     #fm-budget-lines .fm-budget-home { flex:0 1 100%; }
-    #fm-goal-kpis .fm-goal-kpi-title { flex:0 1 100%; }
-    #fm-goal-kpis .fm-goal-kpi-metrics { max-inline-size:100%; }
-    #fm-goal-kpis .fm-goal-readiness, #fm-goal-kpis .fm-goal-pace { flex:0 1 100%; }
 }
 .fm-goal-drive { display:flex; flex-wrap:wrap; align-items:center; gap:4px 8px; margin:2px 0 4px; }
 .fm-goal-drive button { font:inherit; color:inherit; background:#202633; border:1px solid #546074;
@@ -189,8 +193,8 @@ def goal_kpis(goals):
         gid, title = html.escape(goal['id']), html.escape(goal['title'])
         off = '' if goal['driven'] else ' class="fm-goal-kpi-off"'
         rows.append(f'<li{off}><a class="fm-goal-kpi-title" href="#doel-{gid}" title="{title}">{title}</a>'
-                    f'<span class="fm-goal-kpi-metrics">{"".join(metrics)}</span>'
-                    f'{readiness_marker(goal)}{pace_marker(goal)}</li>')
+                    f'<div class="fm-goal-kpi-circle"><span class="fm-goal-kpi-metrics">{"".join(metrics)}</span>'
+                    f'{readiness_marker(goal)}{pace_marker(goal)}</div></li>')
     return f'<ul id="fm-goal-kpis" role="list" aria-label="Status per doel">{"".join(rows)}</ul>'
 
 
@@ -268,10 +272,11 @@ def render_preview(page, goals, allow=None):
     if allow:
         goals = [g for g in goals if g['id'] in allow]
     statuses = {key: item_status(item) for key, item in item_keys(goals).items()}
+    labels = goal_item_labels(goals, statuses)
     patches = [(heading, generated(STYLE + drive_kpi(goals) + items_kpi(list(statuses.values()))))]
     for node in parsed.nodes:
         if node.key in statuses and is_slot(node):
-            patches.extend(slot_patches(node, statuses[node.key]))
+            patches.extend(slot_patches(node, statuses[node.key], labels[node.key]))
     for g in goals:
         cards = goal_cards(parsed, g)
         if len(cards) != 1:
@@ -624,8 +629,8 @@ def is_slot(node):
             and 'fm-goal-item-status' in node.classes)
 
 
-def slot_patches(node, state):
-    return [(node.end - 1, f' data-fm-goal-status="{state}"'), (node.end, generated(STATUSES[state][0]))]
+def slot_patches(node, state, label):
+    return [(node.end - 1, f' data-fm-goal-status="{state}"'), (node.end, generated(label))]
 
 
 WBS_IDS = {'wbs-blok', 'wbs'}
@@ -659,9 +664,35 @@ def item_keys(goals):
     return {f"{g['id']}/{i['id']}": i for g in goals for i in g['items']}
 
 
-def label_slot(key, state):
+def goal_item_labels(goals, statuses):
+    # Keep the verified state (and its colour/count) separate from the captain's action label.
+    now = time.time()
+    closed = {'done', 'dropped'}
+    labels = {key: STATUSES[state][0] for key, state in statuses.items()}
+    for goal in goals:
+        gid = goal['id']
+        for item in goal['items']:
+            key = f'{gid}/{item["id"]}'
+            if item.get('class') != 'captain' or statuses[key] not in ('open-captain', 'waiting'):
+                continue
+            blocked = any(statuses.get(f'{gid}/{dep}') not in closed for dep in item.get('after', []))
+            if item.get('state') == 'waiting':
+                kind, _, target = (item.get('wait_on') or '').partition(':')
+                if kind in ('item', 'external'):
+                    ref = target if kind == 'item' and '/' in target else f'{gid}/{target}'
+                    blocked |= statuses.get(ref) not in closed
+                elif kind == 'pr':
+                    blocked = True
+                elif kind == 'until' and target.isascii() and target.isdigit():
+                    blocked |= int(target) > now
+            if blocked:
+                labels[key] = LATER_FOR_YOU
+    return labels
+
+
+def label_slot(key, state, label):
     return (f'<span class="fm-goal-item-status" data-fm-goal-item="{html.escape(key, quote=True)}"'
-            f' data-fm-goal-status="{state}">{STATUSES[state][0]}</span>')
+            f' data-fm-goal-status="{state}">{label}</span>')
 
 
 def ring_id(goal):
@@ -677,13 +708,15 @@ def goal_item_title(item):
     return (override.strip() if isinstance(override, str) else '') or item['title'].partition(' - ')[0].strip()
 
 
-def goal_steps(goal, ring):
+def goal_steps(goal, ring, labels):
     gid, items = goal['id'], goal['items']
-    rows = ''.join(f'<li>{html.escape(goal_item_title(i))} {label_slot(gid + "/" + i["id"], i["status"])}</li>'
-                   for i in items)
+    rows = []
+    for item in items:
+        key = f'{gid}/{item["id"]}'
+        rows.append(f'<li>{html.escape(goal_item_title(item))} {label_slot(key, item["status"], labels[key])}</li>')
     return (f'<details class="fm-goal-steps" id="{steps_id(goal)}">'
             f'<summary class="small mute">Alle stappen ({len(items)})</summary>'
-            f'{ring}<ul>{rows}</ul></details>')
+            f'{ring}<ul>{"".join(rows)}</ul></details>')
 
 
 def render_truth(page, goals, budget_lines=None):
@@ -693,6 +726,7 @@ def render_truth(page, goals, budget_lines=None):
         return base
     heading_at = heading_end(base, parsed)
     items = item_keys(goals)
+    labels = goal_item_labels(goals, {key: item['status'] for key, item in items.items()})
     patches, covered, wbs_keys = [], defaultdict(set), {}
     for node in parsed.nodes:
         if not node.key or not is_slot(node):
@@ -702,7 +736,7 @@ def render_truth(page, goals, budget_lines=None):
             wbs_keys[box.attrs['data-id']] = node.key
         if node.key in items:
             state = items[node.key]['status']
-            patches.extend(slot_patches(node, state))
+            patches.extend(slot_patches(node, state, labels[node.key]))
             covered[view].add(node.key)
     # Rich cards can inherit identity from their linked SVG box, never from title or release stage.
     keyed_cards = {node.ancestor(kanban_card) for node in parsed.nodes if node.key}
@@ -710,14 +744,14 @@ def render_truth(page, goals, budget_lines=None):
         key = wbs_keys.get(card.attrs.get('data-wbs'))
         if (key in items and kanban_card(card) and card not in keyed_cards and card.visible
                 and card.ancestor(lambda n: n.id == 'kanban')):
-            patches.append((card.end, generated(label_slot(key, items[key]['status']))))
+            patches.append((card.end, generated(label_slot(key, items[key]['status'], labels[key]))))
             covered['Kanban card'].add(key)
 
     overview = STYLE + goal_kpis(goals) + budget_strip(budget_lines) + drive_kpi(goals) + items_kpi([i['status'] for i in items.values()])
     for goal in goals:
         gid = goal['id']
         controls = drive_switch(goal) + pace_marker(goal, card=True)
-        steps = goal_steps(goal, items_kpi([i['status'] for i in goal['items']], ring_id(goal)))
+        steps = goal_steps(goal, items_kpi([i['status'] for i in goal['items']], ring_id(goal)), labels)
         drive = 'on' if goal['driven'] else 'off'
         cards = goal_cards(parsed, goal)
         if cards:
@@ -742,7 +776,7 @@ def render_truth(page, goals, budget_lines=None):
         for key, item in missing.items():
             group = item['status'] if view == 'Kanban card' else key.split('/', 1)[0]
             groups[group].append(f'<div class="{css}">{html.escape(item["title"])} '
-                                 f'{label_slot(key, item["status"])}</div>')
+                                 f'{label_slot(key, item["status"], labels[key])}</div>')
         titles = {g['id']: g['title'] for g in goals}
         titles = {k: v[0] for k, v in STATUSES.items()} if view == 'Kanban card' else titles
         content = '<h3>Geverifieerde doeltaken</h3>' + ''.join(
@@ -759,6 +793,7 @@ def render_truth(page, goals, budget_lines=None):
 def verify_goal_views(page, goals, budget_lines=None):
     parsed = GoalPage(page)
     items = item_keys(goals)
+    labels = goal_item_labels(goals, {key: item['status'] for key, item in items.items()})
     problems, covered = [], Counter()
     expected_cards = {f'doel-{g["id"]}' for g in goals}
     expected_rings = {ring_id(g) for g in goals}
@@ -815,7 +850,7 @@ def verify_goal_views(page, goals, budget_lines=None):
                 check_markup(pace, card)
             ring = items_kpi([i['status'] for i in goal['items']], ring_id(goal))
             check_markup(ring, card)
-            check_markup(goal_steps(goal, ring), card)
+            check_markup(goal_steps(goal, ring, labels), card)
             switch = GoalPage(drive_switch(goal)).nodes[0].signature()
             switches = [n.signature() for n in parsed.nodes if 'fm-goal-drive' in n.classes
                         and n.visible and n.ancestor(lambda parent: parent is card)]
@@ -832,8 +867,9 @@ def verify_goal_views(page, goals, budget_lines=None):
         view, box = slot_view(node)
         stated = node.attrs.get('data-fm-goal-status')
         expected = items[node.key]['status']
-        if stated != expected or node.text().strip() != STATUSES[expected][0]:
-            problems.append(f'stale status of {node.key}: expected {STATUSES[expected][0]} ({expected})')
+        label = labels[node.key]
+        if stated != expected or node.text().strip() != label:
+            problems.append(f'stale status of {node.key}: expected {label} ({expected})')
         if view:
             covered[view, node.key] += 1
             box_keys[box].add(node.key)
