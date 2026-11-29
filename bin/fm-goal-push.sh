@@ -13,6 +13,10 @@
 # before the start. Each mark logs its attempt, then "mark result" (landed or
 # refused with the guard's reason). A done proposal needs a landing newer than
 # the item's latest mark; a running mark names its task.
+# A drive item waiting on external:<condition> can route its linked, unstarted
+# task through the same broker and admission budget without first clearing the
+# wait. Queued starts retain the wait; a successful start records running.
+# Captain-class items and captain waits are never dispatched from a wait.
 # FM_GOAL_PUSH_CAPACITY replaces fm-capacity.sh for lab tests only.
 set -u
 export LC_ALL=C
@@ -54,7 +58,7 @@ owned() {
 
 startable() {
   owned "$1" && [ "${FM_GOAL_ITEMS_CLASSES[$1]}" = drive ] &&
-    _fm_goal_item_startable "$1" "$STATE" "$FM_GOAL_DATA"
+    _fm_goal_item_startable "$1" "$STATE" "$FM_GOAL_DATA" --goal-push
 }
 
 load_eligible() {
@@ -184,7 +188,13 @@ reconcile() {
       age=$((now - since))
       case "$ref" in
         '') [ "$age" -ge 1800 ] || return 1 ;;
-        external:*) [ "$age" -ge 3600 ] || return 1 ;;
+        external:*)
+          [ "$age" -ge 3600 ] || return 1
+          # The dispatch pass owns actionable waits; don't also ask to clear one.
+          startable "$i" && return 1
+          _fm_goal_item_worker "$i" "$STATE" "$FM_GOAL_VIEW_DATA"
+          case "$FM_GOAL_WORKER" in working|parked|blocked|paused) return 1 ;; esac
+          ;;
         *) return 1 ;; # Explicit wait resolution belongs to the goal grammar.
       esac
       still_driven "$goal" || return 1
@@ -236,23 +246,28 @@ draft_brief() {
 # Track reached, uncovered episodes only. A covered/cleared observation
 # removes the episode, allowing a future episode to ring without an hourly nag.
 captain_notices() {
-  local file="$STATE/.goal-push-captain" goals audit count prior='' next='' tmp status kind binding episode row
+  local file="$STATE/.goal-push-captain" goals audit count prior='' next='' tmp status kind binding episode row msg key
   [ ! -L "$file" ] && { [ ! -e "$file" ] || [ -f "$file" ]; } || return 1
   goals=$(FM_CREW_STATE_NO_FORGE=1 "$SCRIPT_DIR/fm-goal.sh" export --driven | jq -ec '.goals') || return 1
   audit=$(printf '%s\n' "$goals" | "$SCRIPT_DIR/../tools/cockpit/cockpit-sync.sh" \
     --goal-home "$FM_HOME" --state "$FM_GOAL_VIEW_STATE" --captain-waiting --goal-items-stdin) || return 1
-  count=$(awk '$1 == "MISSING" {n++} END {print n+0}' <<< "$audit")
+  count=$(awk '$1 == "MISSING" && $2 == "goal" {n++} END {print n+0}' <<< "$audit")
   [ "$goals" = '[]' ] || log "captain_missing=$count"
   if [ "$command" != tick ]; then
     [ "$run_mode" = enforce ] && [ "$(mode)" = enforce ] || return 0
   fi
   [ ! -f "$file" ] || prior=$(<"$file")
   while IFS=$'\t' read -r status kind binding episode; do
-    [ "$status" = MISSING ] && [ "$kind" = goal ] && [ -n "$episode" ] || continue
-    row="$binding $episode"
+    [ "$status" = MISSING ] && [ -n "$episode" ] || continue
+    case "$kind" in
+      goal) key=$binding; row="$binding $episode"; msg="captain item NOT on cockpit: $binding" ;;
+      goal-class)
+        key="$kind:$binding"; row="$kind $binding $episode"
+        msg="captain wait needs a captain-class item with a Section 1 card: $binding" ;;
+      *) continue ;;
+    esac
     if grep -Fxq -- "$row" <<< "$prior" || {
-      still_driven "${binding%%/*}" && fm_wake_append check "goal-push:captain:$binding" \
-        "check: captain item NOT on cockpit: $binding"; }; then
+      still_driven "${binding%%/*}" && fm_wake_append check "goal-push:captain:$key" "check: $msg"; }; then
       next="${next:+$next$'\n'}$row"
     fi
   done <<< "$audit"
@@ -313,7 +328,7 @@ run_pass() {
       fi
       if [ "$listed" -eq 0 ]; then
         links=$("$SCRIPT_DIR/fm-goal.sh" launch-links) || return 1
-        ready=$("$AUTO" list | awk '$2 == "start" {print $1}')
+        ready=$("$AUTO" list --goal-push | awk '$2 == "start" {print $1}')
         held=$("$ADMISSION" list --goal-push | awk '$2 == "held" {print $1, $3}')
         off=$(awk '$2 == "off" {print $1}' <<< "$links")
         listed=1
@@ -321,7 +336,12 @@ run_pass() {
       ! grep -Fxq -- "$task" <<< "$off" || continue
       queued=0
       if grep -Fxq -- "$task $binding" <<< "$held"; then queued=1
-      elif ! grep -Fxq -- "$task" <<< "$ready"; then continue
+      elif ! grep -Fxq -- "$task" <<< "$ready"; then
+        if [ "${FM_GOAL_M_STATES[$i]}" = waiting ] && still_driven "$goal"; then
+          notice "external-$(printf '%s\n' "$binding" "$task" | cksum | tr ' ' '-')" \
+            "external goal wait $binding ($task) has no dispatchable ready row or scoped admission; check the broker's list"
+        fi
+        continue
       fi
       if [ "$budget" -ne 0 ]; then
         remaining=$(headroom) || remaining=0
@@ -342,8 +362,8 @@ run_pass() {
       fi
       [ -z "$result" ] || log "$result"
       case "$result" in
-        "started $task"*|"admission: started $task")
-          mark "$goal" "$i" running "started $task through routed admission" "$task" || true ;;
+        "started $task"|"started $task ("*|"admission: started $task")
+          mark "$goal" "$i" running "started $task through routed admission${FM_GOAL_M_ON[$i]:+ for ${FM_GOAL_M_ON[$i]}}" "$task" || true ;;
       esac
     done
   done < <(fm_goal_active_records "$FM_GOAL_VIEW_STATE" --driven 2>/dev/null)

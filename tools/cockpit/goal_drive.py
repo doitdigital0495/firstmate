@@ -710,10 +710,23 @@ def goal_item_title(item):
 
 def goal_steps(goal, ring, labels):
     gid, items = goal['id'], goal['items']
+    closed = {item['id'] for item in items if item['status'] in ('done', 'dropped')}
     rows = []
     for item in items:
         key = f'{gid}/{item["id"]}'
-        rows.append(f'<li>{html.escape(goal_item_title(item))} {label_slot(key, item["status"], labels[key])}</li>')
+        task, worker = item.get('task'), item.get('task_state')
+        detail = ''
+        if 'task_state' in item:
+            state = {'working': 'running', 'unknown': 'running unknown', 'none': 'not running',
+                     'done': 'not running', 'failed': 'not running'}.get(worker, f'not running: {worker}')
+            detail = f'Worker: {task} ({state})' if task else 'Worker: none'
+        waits = [dep for dep in item.get('after', []) if dep not in closed]
+        if item.get('state') == 'waiting':
+            waits.append(item.get('wait_on') or 'marked waiting')
+        if waits:
+            detail += f'{"; " if detail else ""}Wait: {", ".join(waits)}'
+        note = f' <span class="small mute">{html.escape(detail)}</span>' if detail else ''
+        rows.append(f'<li>{html.escape(goal_item_title(item))} {label_slot(key, item["status"], labels[key])}{note}</li>')
     return (f'<details class="fm-goal-steps" id="{steps_id(goal)}">'
             f'<summary class="small mute">Alle stappen ({len(items)})</summary>'
             f'{ring}<ul>{"".join(rows)}</ul></details>')

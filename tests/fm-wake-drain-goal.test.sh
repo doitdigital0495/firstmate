@@ -78,6 +78,7 @@ test_captain_cockpit_round_trip() {
   lab_env "$dir" bash "$GOAL" mark I2 sign 'done' -- 'signed off' >/dev/null || fail 'done captain mark failed'
   lab_env "$dir" "$DRAIN" > "$out" 2>&1 || fail 'captain cockpit drain failed'
   grep -Fx 'captain items NOT on cockpit: I1/build I1/sign' "$out" || fail "wrong missing ids: $(cat "$out")"
+  grep -Fx 'captain waits need a captain-class item with a Section 1 card: I1/build' "$out" || fail 'wrong class not reported'
   grep -F 'PACE I1:' "$out" | grep -Fq 'captain_missing 2' || fail 'missing pace count'
   lab_env "$dir" "$sync" --goal-home "$dir" --captain-waiting > "$out" || fail 'initial audit failed'
   grep -Fx $'MISSING\tgoal\tI1/sign' "$out" || fail 'captain class item not detected as missing'
@@ -88,6 +89,7 @@ test_captain_cockpit_round_trip() {
   lab_env "$dir" "$sync" --goal-home "$dir" --captain-waiting > "$out" || fail 'captain cockpit audit failed'
   grep -Fx $'on-cockpit\tgoal\tI1/sign' "$out" || fail 'captain class item not detected as present'
   grep -Fx $'on-cockpit\tgoal\tI1/build' "$out" || fail 'typed captain wait not detected as present'
+  grep -Fx $'MISSING\tgoal-class\tI1/build' "$out" || fail 'coverage hid the class defect'
   if grep -Fq 'I2/sign' "$out"; then fail 'done captain item was audited'; fi
   lab_env "$dir" "$DRAIN" > "$out" 2>&1 || fail 'post-sync drain failed'
   grep -F 'PACE I1:' "$out" | grep -Fq 'captain_missing 0' || fail 'present items still counted'
