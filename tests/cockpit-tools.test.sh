@@ -1245,6 +1245,33 @@ for state in 'done' dropped; do
 done
 pass 'cockpit section 1: agent-gated cards hide until done or dropped; captain-ready cards and goal views remain'
 
+# A captain item deferred to a future date is not doable now: out of section 1 until that date, never out of the goal view.
+SYNC_HOME="$TMP_ROOT/deferred-home"
+mkdir -p "$SYNC_HOME/state" "$SYNC_HOME/data"
+printf '%s\n' \
+  'item [id=later] [owner=captain] [class=captain]: Sign later' \
+  'item [id=lapsed] [owner=captain] [class=captain]: Sign after the date' \
+  'item [id=now] [owner=captain] [class=captain]: Sign now' > "$TMP_ROOT/deferred-items"
+for id in later lapsed now; do
+  add_demo_card "$TMP_ROOT/deferred-items" "$id"
+done
+deferred() { in_sync_home bash "$ROOT/bin/fm-goal.sh" "$@"; }
+deferred start demo-deferred --title 'Deferred signing' --done-when 'Signed' \
+  --named-by 'sign later' --plan plan.md --items-file "$TMP_ROOT/deferred-items" >/dev/null || fail 'could not start demo-deferred'
+NOW_EPOCH=$(date +%s)
+deferred mark demo-deferred later waiting --on "until:$((NOW_EPOCH + 86400 * 90))" -- 'deferred by the captain' >/dev/null || fail 'could not defer later'
+deferred mark demo-deferred lapsed waiting --on "until:$((NOW_EPOCH - 60))" -- 'deferral date passed' >/dev/null || fail 'could not lapse lapsed'
+sync > "$TMP_ROOT/deferred-sync.out" 2>&1 || fail "deferred sync failed: $(<"$TMP_ROOT/deferred-sync.out")"
+DEFERRED_PAGE="$TMP_ROOT/deferred.html"
+printf '%s\n' '<section id="captain-door"></section><h2 id="doelen">Doelen</h2>' > "$DEFERRED_PAGE"
+python3 -I "$TOOLS/goal_drive.py" --truth "$TRUTH" --page "$DEFERRED_PAGE" || fail 'deferred page did not render'
+if grep -Fq 'data-cockpit-captain="demo-deferred/later"' "$DEFERRED_PAGE"; then fail 'future until card shown in section 1'; fi
+grep -Fq 'data-fm-goal-item="demo-deferred/later"' "$DEFERRED_PAGE" || fail 'future until item missing from goal view'
+for id in lapsed now; do
+  grep -Fq "data-cockpit-captain=\"demo-deferred/$id\"" "$DEFERRED_PAGE" || fail "doable captain card missing: $id"
+done
+pass 'cockpit section 1: a captain item deferred to a future date hides until it passes; past date and plain items show; goal view keeps it'
+
 # Fixed layout: exercise the public writer, renderer and verifier, not their source.
 layout_red=0
 layout_fail() { printf 'fixed layout regression: %s\n' "$*" >&2; layout_red=1; }
