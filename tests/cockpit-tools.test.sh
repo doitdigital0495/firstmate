@@ -270,10 +270,10 @@ kpis = ElementTree.fromstring(page[kpi_start:page.index('</ul>', kpi_start) + le
 assert len(kpis) == 2
 alpha, beta = kpis
 assert alpha[0].text == 'Doel alpha' and alpha[0].get('href') == '#doel-alpha'
-assert [metric.text for metric in alpha[1]] == ['1/9 Klaar', '2 Kan starten', '1 Bezig', '3 Wacht', '1 Aan jou']
+assert [metric.text for metric in alpha.findall('.//span[@data-fm-goal-status]')] == ['1/9 Klaar', '2 Kan starten', '1 Bezig', '3 Wacht', '1 Aan jou']
 assert not alpha.get('class')
 assert beta[0].text == 'Doel beta' and beta.get('class') == 'fm-goal-kpi-off'
-assert [metric.text for metric in beta[1]] == ['0/1 Klaar', '0 Kan starten', '0 Bezig', '1 Wacht', '0 Aan jou']
+assert [metric.text for metric in beta.findall('.//span[@data-fm-goal-status]')] == ['0/1 Klaar', '0 Kan starten', '0 Bezig', '1 Wacht', '0 Aan jou']
 assert 'wordt gedreven' in page and '>uit</span>' in page
 assert 'Alpha steps' in page and 'Beta steps' in page
 
@@ -465,7 +465,7 @@ import re
 import sys
 page = Path(sys.argv[1]).read_text()
 rows = ElementTree.fromstring(re.search(r'<ul id="fm-goal-kpis".*?</ul>', page, re.S)[0])
-labels = {row[0].get('href'): row.find('span[@class="fm-goal-readiness"]').text for row in rows}
+labels = {row[0].get('href'): row.find('.//span[@class="fm-goal-readiness"]').text for row in rows}
 assert labels == {'#doel-mixed': 'Instructies klaar: 4/5',
                   '#doel-unknown': 'Instructies klaar: 0/1 · 1 niet gecontroleerd',
                   '#doel-captain': 'Geen crewtaken'}, labels
@@ -762,6 +762,24 @@ grep -Fq 'id="doel-gamma"' "$added" || fail 'outside-scope goal did not get a ge
 grep -Fq '<h3>Controle &amp; afronding</h3>' "$added" || fail 'record title missing from fallback card'
 grep -Fq '>De uitkomst is gecontroleerd</p>' "$added" || fail 'record completion text missing from fallback card'
 grep -Fq '<li>Controleer de uitkomst ' "$added" || fail 'record step title missing from fallback card'
+python3 -I - "$added" <<'PY' || fail 'each goal needs one circle KPI and a readable linked title'
+from pathlib import Path
+import re
+import sys
+from xml.etree import ElementTree
+
+page = Path(sys.argv[1]).read_text()
+rows = ElementTree.fromstring(re.search(r'<ul id="fm-goal-kpis".*?</ul>', page, re.S)[0])
+assert len(rows) == 3
+for row in rows:
+    title = row.find('a')
+    assert title.get('href').startswith('#doel-') and title.text == title.get('title')
+    circles = row.findall('div[@class="fm-goal-kpi-circle"]')
+    assert len(circles) == 1, title.text
+    assert len(circles[0].findall('.//span[@data-fm-goal-status]')) == 5, title.text
+    assert circles[0].find('span[@class="fm-goal-readiness"]') is not None, title.text
+PY
+pass 'cockpit goal KPIs: each goal has one circle with its metrics and readiness, and a linked title'
 
 SYNC_PAGE="$TMP_ROOT/sync-page.html"
 sync_page() { # sync_page <section-inner>
@@ -1236,14 +1254,36 @@ done
 for id in ready by-captain-item by-captain-key; do
   grep -Fq "data-cockpit-captain=\"demo-gates/$id\"" "$GATES_PAGE" || fail "captain-ready card missing: $id"
 done
+check_later_labels() {
+  python3 -I - "$GATES_PAGE" "$1" <<'PY'
+from pathlib import Path
+import re
+import sys
+
+page = Path(sys.argv[1]).read_text()
+labels = {}
+for key, label in re.findall(r'data-fm-goal-item="demo-gates/([^"]+)"[^>]*>([^<]+)</span>', page):
+    labels.setdefault(key, []).append(label)
+later = set(sys.argv[2].split(','))
+for key, texts in labels.items():
+    assert len(texts) == 3 and len(set(texts)) == 1, (key, texts)
+    assert (texts[0] == 'Later for you') == (key in later), (key, texts)
+assert later <= labels.keys(), labels
+PY
+}
+check_later_labels 'by-item,by-external,by-after,by-captain-item' || fail 'waiting captain labels are not shared across views'
+sync --verify-page "$GATES_PAGE" > "$TMP_ROOT/gates-verify.out" || fail 'page with later captain labels did not verify'
 for state in 'done' dropped; do
   note='agent prerequisite dropped'
   if [ "$state" = 'done' ]; then note='landed via https://github.com/demo/repo/pull/7'; fi
   agent_gate mark demo-gates build "$state" -- "$note" >/dev/null || fail "could not mark build $state"
   sync > "$TMP_ROOT/gates-sync.out" 2>&1 || fail "agent gates sync failed: $(<"$TMP_ROOT/gates-sync.out")"
   jq -e '[.section1[][].key] | length == 6' "$TRUTH" >/dev/null || fail "$state agent prerequisite still hides a captain card"
+  python3 -I "$TOOLS/goal_drive.py" --truth "$TRUTH" --page "$GATES_PAGE" || fail 'could not rebuild after prerequisite cleared'
+  check_later_labels 'by-after,by-captain-item' || fail "$state prerequisite still shows Later for you"
 done
 pass 'cockpit section 1: agent-gated cards hide until done or dropped; captain-ready cards and goal views remain'
+pass 'cockpit goal item labels: Later for you is shared across views and clears when the prerequisite closes'
 
 # A captain item deferred to a future date is not doable now: out of section 1 until that date, never out of the goal view.
 SYNC_HOME="$TMP_ROOT/deferred-home"
@@ -1266,7 +1306,8 @@ DEFERRED_PAGE="$TMP_ROOT/deferred.html"
 printf '%s\n' '<section id="captain-door"></section><h2 id="doelen">Doelen</h2>' > "$DEFERRED_PAGE"
 python3 -I "$TOOLS/goal_drive.py" --truth "$TRUTH" --page "$DEFERRED_PAGE" || fail 'deferred page did not render'
 if grep -Fq 'data-cockpit-captain="demo-deferred/later"' "$DEFERRED_PAGE"; then fail 'future until card shown in section 1'; fi
-grep -Fq 'data-fm-goal-item="demo-deferred/later"' "$DEFERRED_PAGE" || fail 'future until item missing from goal view'
+grep -Eq 'data-fm-goal-item="demo-deferred/later"[^>]*>Later for you</span>' "$DEFERRED_PAGE" \
+  || fail 'future until item missing its Later for you label'
 for id in lapsed now; do
   grep -Fq "data-cockpit-captain=\"demo-deferred/$id\"" "$DEFERRED_PAGE" || fail "doable captain card missing: $id"
 done
