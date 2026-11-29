@@ -1116,12 +1116,14 @@ cap_outcome_line() {  # <line> <max-bytes>
 # read-only brief collapses its details. A goal readout fault must not hide
 # the wakes beside it or suppress the other readout.
 print_goal_section() {
-  local out missing sync="$SCRIPT_DIR/../tools/cockpit/cockpit-sync.sh"
+  local out missing misclassified sync="$SCRIPT_DIR/../tools/cockpit/cockpit-sync.sh"
   [ -x "$SCRIPT_DIR/fm-goal.sh" ] || return 0
   if [ -x "$sync" ]; then
     if out=$(FM_CREW_STATE_NO_FORGE=1 fm_run_timed 60 "$sync" --goal-home "$FM_HOME" --state "$STATE" --captain-waiting); then
-      missing=$(awk '$1 == "MISSING" {printf " %s", $3}' <<< "$out")
+      missing=$(awk '$1 == "MISSING" && $2 != "goal-class" {printf " %s", $3}' <<< "$out")
+      misclassified=$(awk '$1 == "MISSING" && $2 == "goal-class" {printf " %s", $3}' <<< "$out")
       [ -z "$missing" ] || printf 'captain items NOT on cockpit:%s\n' "$missing"
+      [ -z "$misclassified" ] || printf 'captain waits need a captain-class item with a Section 1 card:%s\n' "$misclassified"
     else
       printf 'GOAL SKIPPED: captain cockpit audit failed; run cockpit-sync.sh --captain-waiting for details\n' >&2
     fi

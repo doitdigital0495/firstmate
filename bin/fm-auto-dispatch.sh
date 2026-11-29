@@ -9,6 +9,7 @@
 #
 # Usage:
 #   fm-auto-dispatch.sh list    one line per ready row: <id> <start|skip: why>
+#   fm-auto-dispatch.sh list --goal-push   read-only view for scoped goal dispatch
 #   fm-auto-dispatch.sh draft-row <task> <project>   check the unique ready ship row
 #   fm-auto-dispatch.sh check   the watcher check (state/auto-dispatch.check.sh):
 #                               shadow reports a changed candidate set once;
@@ -262,12 +263,22 @@ goal_can_start() {  # <id> <launch-links rows>
                   END { exit !(on && !off) }' <<< "$2"
 }
 
+launch_links() {  # <scope> [task]
+  local scope=$1
+  shift
+  if [ "$scope" = goal ]; then
+    "$SCRIPT_DIR/fm-goal.sh" launch-links --goal-push "$@"
+  else
+    "$SCRIPT_DIR/fm-goal.sh" launch-links "$@"
+  fi
+}
+
 # One "<id> <verdict>" line per ready row.
 verdicts() {
   local id kind repo v m links='' only=${1:-} scope=${2:-}
   m=$(mode)
   if [ "$m" = enforce ]; then
-    links=$("$SCRIPT_DIR/fm-goal.sh" launch-links) || links=''
+    links=$(launch_links "$scope") || links=''
   fi
   while read -r id kind repo; do
     [ -n "${id:-}" ] || continue
@@ -281,7 +292,13 @@ verdicts() {
   done < <(ready_rows | cut -d' ' -f1,3,4)
 }
 
-cmd_list() { verdicts; }
+cmd_list() {
+  case "$#:${1-}" in
+    0:) verdicts ;;
+    1:--goal-push) verdicts '' goal ;;
+    *) die 'expected list [--goal-push]' ;;
+  esac
+}
 
 # Dispatch one row; prints one outcome line. Never trusts dispatch output as
 # shell text: only its exit status and grepped evidence lines are read.
@@ -368,7 +385,7 @@ cmd_run() {
       'start '*)
         # Verdicts can be buffered while the previous launch is in progress.
         [ -n "$only" ] || [ "$(mode)" = enforce ] || break
-        links=$("$SCRIPT_DIR/fm-goal.sh" launch-links "$id") || continue
+        links=$(launch_links "$scope" "$id") || continue
         goal_can_start "$id" "$links" || continue
         v=${v#start }
         # shellcheck disable=SC2086 # verdict output is flag words, never evaluated
@@ -423,7 +440,7 @@ cmd_drop() {
 }
 
 case "${1:-}" in
-  list) cmd_list ;;
+  list) shift; cmd_list "$@" ;;
   draft-row) shift; cmd_draft_row "$@" ;;
   check) cmd_check ;;
   run) shift; cmd_run "$@" ;;

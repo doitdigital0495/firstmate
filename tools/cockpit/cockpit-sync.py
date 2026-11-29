@@ -465,6 +465,8 @@ def audit_captain_waiting(args):
         episode = (f'{goal["started_epoch"]}:{goal["drive_revision"]}:{item["since"]}:{wait or "captain"}'
                    if reached else '')
         emit(f'goal item {key}' in sources, 'goal', key, episode)
+        if wait and item['class'] != 'captain':
+            emit(False, 'goal-class', key, episode)
     if not args.goal_items_stdin:
         for row in captain_hold_rows(home):
             task = row['id']
@@ -536,6 +538,9 @@ def verify_item(item, task_state, pr, must_wait):
     elif task_state == 'done':
         tail = f'PR {number} is {state}' if pr else 'no PR'
         flags.append(('task-done-not-marked', f'marked {mark}, its task is done ({tail})'))
+    if (mark == 'waiting' and not captain and (item.get('wait_on') or '').startswith('external:')
+            and not live):
+        flags.append(('external-wait-no-live-task', 'external wait has no live worker'))
     return status, flags
 
 
@@ -862,6 +867,9 @@ def captain_list(goals, dropped, homes, scope, sm_projects, decisions, extra_wai
     for key, goal, item, wait in waits:
         if item['status'] in CLOSED:
             continue
+        if wait and item['class'] != 'captain':
+            mismatches.append({'key': key, 'kind': 'captain-wait-not-captain-class',
+                               'text': 'captain wait needs a captain-class item with a Section 1 card'})
         task = item['task']
         if not wait and task and task not in held and 'Captain decision:' in known.get(task, ''):
             mismatches.append({'key': key, 'kind': 'answered-not-marked',
@@ -1231,7 +1239,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog='cockpit-sync.py', description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--goal-home', default=os.environ.get('COCKPIT_GOAL_HOME'))
-    parser.add_argument('--captain-waiting', action='store_true')
+    parser.add_argument('--captain-waiting', action='store_true',
+                        help='audit Section 1 coverage; MISSING goal-class flags a drive item waiting on the captain')
     parser.add_argument('--goal-items-stdin', action='store_true')
     parser.add_argument('--state', type=Path)
     parser.add_argument('--goal-id', action='append')

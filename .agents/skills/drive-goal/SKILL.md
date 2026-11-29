@@ -32,7 +32,8 @@ Split preparation into drive items and leave unrelated work without an edge to t
 In the owning home, record one held task for the personal step with the personal-action context and `close: done`, and link its exact id with `task=` or `mark open --task` so the cockpit joins the goal item to that one card.
 The answer key is the held task id, not a second question under the goal item id.
 Only the owner marks the goal action done after recording the captain's actual result on that task and checking it satisfies the planned evidence; a recommendation, a landing, or an unrelated resolved status is not a result.
-When the plan changes later, `bin/fm-goal.sh edit <id> --items-file <path>` keeps every mark, and an item dropped while it still has marks shows as unplanned drift in `show`.
+When driving uncovers a deviation that must be done, add its `item [id=…] [owner=…] [task=…] [after=…]: …` line to the full item file and run `bin/fm-goal.sh edit <id> --items-file <path>` for that same goal instead of leaving a loose task.
+The edit keeps marks, and removing a marked item shows as unplanned drift in `show`.
 
 ## Driving it
 
@@ -47,13 +48,14 @@ A merged PR is not the end of an item with a target: the GOAL section lists it a
 At each drive turn run `bin/fm-goal.sh probe <id>` so the stage marks follow the world; a probe marks only what its ladder proves, and a rung no probe can prove (a captain-only click) stays for the captain.
 `close <id> --done` refuses while an item is short of its target, so a goal is never closed on a merge alone.
 
-Anything the captain must answer, approve, sign in for, test or check needs a keyed `needs-decision` or to-do and a cockpit entry from firstmate or its secondmate.
-Treat `captain items NOT on cockpit` as work for `cockpit-refresh`, and include any remaining captain checks under "To check" in the done report.
+In the same step that a goal question or personal action becomes necessary, add or edit a `class=captain` item with its keyed hold and card, then run `cockpit-refresh` so the card appears directly in Section 1 while independent work continues.
+Treat a missing cockpit card or a drive item waiting on the captain as a defect to fix in that turn, and include any outstanding captain checks under "To check" in the done report.
 
 ## Marks and the secondmate duty
 
 After every landing, and after any change to one of its items, the item's owner runs `bin/fm-goal.sh mark <id> <item> <state> [--task <task-id>] -- <note>`; in a secondmate home that same command routes the mark to the parent channel itself, so a second mate never writes the parent's record.
 Mark a real wait as `waiting --on <kind>:<ref>` when there is a concrete condition to track.
+For an external wait the crew can drive, link a dispatchable task or brief so the pusher can put a worker on that condition.
 Steer by that duty, not by hope: an `unrecorded landing` line in the GOAL section is the gap, and the owner's next mark closes it.
 Before retiring a second mate that owns items, reassign those items first through `edit`, so no item's owner stream disappears underneath the projection.
 

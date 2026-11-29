@@ -893,7 +893,7 @@ if [ -n "${COCKPIT_TEST_SCREENSHOT_PAGE:-}" ]; then
   cp "$SYNC_PAGE" "$COCKPIT_TEST_SCREENSHOT_PAGE"
 fi
 for defect in 'goal item' 'WBS box' 'Kanban card' 'aggregate ring' 'goal ring' 'visible label' 'foreign item' \
-  'open steps' 'stale step count' 'raw step title' 'goal KPI'; do
+  'open steps' 'stale step count' 'raw step title' 'stale worker' 'goal KPI'; do
   python3 -I - "$TMP_ROOT/complete.html" "$SYNC_PAGE" "$defect" <<'PY' || fail 'fixture mutation failed'
 from pathlib import Path
 import re
@@ -903,7 +903,8 @@ page = original = Path(src).read_text()
 if defect in ('goal item', 'WBS box', 'Kanban card'):
     tag = 'li' if defect == 'goal item' else 'div'
     cls = {'goal item': '', 'WBS box': ' class="fm-goal-box"', 'Kanban card': ' class="kb-card fm-goal-box"'}[defect]
-    pattern = fr'<{tag}{cls}>Dropped step <span [^>]*data-fm-goal-item="gamma/drop"[^>]*>Vervallen</span></{tag}>'
+    worker = r'(?: <span class="small mute">[^<]*</span>)?' if defect == 'goal item' else ''
+    pattern = fr'<{tag}{cls}>Dropped step <span [^>]*data-fm-goal-item="gamma/drop"[^>]*>Vervallen</span>{worker}</{tag}>'
     page, n = re.subn(pattern, '', page)
     assert n == 1, defect
 elif defect in ('aggregate ring', 'goal ring'):
@@ -919,6 +920,8 @@ elif defect == 'stale step count':
     page = page.replace('Alle stappen (11)', 'Alle stappen (10)', 1)
 elif defect == 'raw step title':
     page = page.replace('<li>Build it <span', '<li>Build it - Record context stays in the WBS and Kanban <span', 1)
+elif defect == 'stale worker':
+    page = page.replace('Worker: demo-build (not running)', 'Worker: demo-build (running)', 1)
 elif defect == 'visible label':
     page = page.replace('data-fm-goal-item="gamma/ship" data-fm-goal-status="done">Klaar',
                         'data-fm-goal-item="gamma/ship" data-fm-goal-status="done">Wacht', 1)
@@ -932,7 +935,7 @@ PY
     'aggregate ring') expected='missing or stale goal rendering: doel-item-kpi' ;;
     'goal ring') expected='missing or stale goal rendering: doel-ring-gamma' ;;
     'goal KPI') expected='missing or stale goal rendering: fm-goal-kpis' ;;
-    'open steps'|'stale step count'|'raw step title') expected='missing or stale goal rendering: fm-goal-steps-gamma' ;;
+    'open steps'|'stale step count'|'raw step title'|'stale worker') expected='missing or stale goal rendering: fm-goal-steps-gamma' ;;
     'visible label') expected='stale status of gamma/ship' ;;
     'foreign item') expected='out-of-scope or unknown goal item: other/check' ;;
     *) expected="missing $defect: gamma/drop" ;;
@@ -1227,7 +1230,7 @@ pass 'personal action: one owner card and answer, no default, independent work s
 SYNC_HOME="$TMP_ROOT/agent-gates-home"
 mkdir -p "$SYNC_HOME/state" "$SYNC_HOME/data"
 printf '%s\n' \
-  'item [id=build] [owner=main]: Build the preview' \
+  'item [id=build] [owner=main] [brief-source=preview-build]: Build the preview' \
   'item [id=ready] [owner=captain] [class=captain]: Read the brief' \
   'item [id=by-item] [owner=captain] [class=captain]: Rate the preview' \
   'item [id=by-external] [owner=captain] [class=captain]: Promote the preview' \
@@ -1240,6 +1243,7 @@ done
 agent_gate() { in_sync_home bash "$ROOT/bin/fm-goal.sh" "$@"; }
 agent_gate start demo-gates --title 'Preview review' --done-when 'Preview verified' \
   --named-by 'verify preview' --plan plan.md --items-file "$TMP_ROOT/agent-gates-items" >/dev/null || fail 'could not start demo-gates'
+agent_gate mark demo-gates build waiting --on 'external:demo <provider>' -- 'awaiting preview' >/dev/null
 for pair in by-item:item:build by-external:external:build by-captain-item:item:ready by-captain-key:captain:feedback; do
   agent_gate mark demo-gates "${pair%%:*}" waiting --on "${pair#*:}" -- 'fixture dependency' >/dev/null || fail "could not set $pair"
 done
@@ -1247,6 +1251,10 @@ sync > "$TMP_ROOT/gates-sync.out" 2>&1 || fail "agent gates sync failed: $(<"$TM
 GATES_PAGE="$TMP_ROOT/agent-gates.html"
 printf '%s\n' '<section id="captain-door"></section><h2 id="doelen">Doelen</h2>' > "$GATES_PAGE"
 python3 -I "$TOOLS/goal_drive.py" --truth "$TRUTH" --page "$GATES_PAGE" || fail 'agent gates page did not render'
+grep -Fq 'Worker: preview-build (not running); Wait: external:demo &lt;provider&gt;' "$GATES_PAGE" \
+  || fail 'goal list hid the missing worker or its external wait'
+jq -e 'any(.mismatches[]; .key == "demo-gates/build" and .kind == "external-wait-no-live-task")' "$TRUTH" >/dev/null \
+  || fail 'unowned external wait was not flagged'
 for id in by-item by-external by-after; do
   if grep -Fq "data-cockpit-captain=\"demo-gates/$id\"" "$GATES_PAGE"; then fail "agent-gated card shown: $id"; fi
   grep -Fq "data-fm-goal-item=\"demo-gates/$id\"" "$GATES_PAGE" || fail "agent-gated item missing from goal view: $id"

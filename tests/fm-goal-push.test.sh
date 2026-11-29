@@ -505,4 +505,53 @@ assert_equals 2 "$(grep -c "^new \(derive-me\|bound-task\) $D" "$T/dispatch.log"
 assert_equals 'running running' "$("$G" export derivegoal | jq -r '[.goals[0].items[].state] | join(" ")')" 'both items stay running'
 pass 'a single-project home derives task and project, and a running mark keeps the task bound'
 
+# Editing a driven goal links newly discovered roots without discarding its marks.
+for id in ext-direct ext-source ext-live ext-captain ext-blocked; do brief "$id"; done
+printf '%s\n' 'item [id=root] [owner=main]: Existing root' > "$T/external.items"
+start external
+"$G" mark external root waiting --on 'external:provider' -- 'owner checking provider' >/dev/null
+printf '%s\n' \
+  'item [id=direct] [owner=main] [task=ext-direct]: Check external delivery' \
+  'item [id=source] [owner=main] [brief-source=ext-source]: Obtain external evidence' \
+  'item [id=live] [owner=main] [task=ext-live]: Already being checked' \
+  'item [id=human] [owner=main] [task=ext-captain] [class=captain]: Captain checks' \
+  'item [id=blocked] [owner=main] [task=ext-blocked] [after=root]: Wait for prerequisite' >> "$T/external.items"
+fm_test_add_goal_cards "$T/external.items"
+"$G" edit external --items-file "$T/external.items" >/dev/null
+# Exercise both an hour-old wait and fresh waits; the age threshold is not a dispatch gate.
+printf 'goal [goal=external] [item=direct] [state=waiting] [on=external%%3Aprovider] [at=%s]: provider pending\n' \
+  "$(( $(date +%s) - 4000 ))" >> "$H/state/goals/external.marks"
+for id in source live human blocked; do
+  "$G" mark external "$id" waiting --on 'external:provider' -- 'provider pending' >/dev/null
+done
+printf 'kind=ship\n' > "$H/state/ext-live.meta"
+: > "$T/hold-ext-source"
+printf 'enforce\n' > "$H/config/auto-dispatch"
+"$ROOT/bin/fm-auto-dispatch.sh" run
+assert_no_grep 'new ext-' "$T/dispatch.log" 'unscoped automatic dispatch cannot start external waits'
+capacity 0
+"$P" run
+assert_no_grep 'new ext-' "$T/dispatch.log" 'external waits cannot start with no headroom'
+capacity 3
+"$P" run --dry-run
+assert_no_grep 'new ext-' "$T/dispatch.log" 'external waits do not start in shadow'
+"$P" run
+assert_grep 'new ext-direct ' "$T/dispatch.log" 'external wait starts its linked task instead of only logging staleness'
+assert_no_grep 'goal wait is stale: external/direct' "$H/state/goal-push.log" 'the dispatchable stale wait does not ask the owner to clear it'
+assert_present "$H/state/admission-queue/ext-source.start" 'external wait queues the task from its brief-source'
+assert_equals 'external:provider' "$("$G" export external | jq -r '.goals[0].items[] | select(.id == "source").wait_on')" 'held admission preserves the wait'
+"$P" run
+"$P" run
+assert_equals 1 "$(grep -c '^new ext-direct ' "$T/dispatch.log")" 'next push does not double-dispatch the started task'
+assert_equals 1 "$(grep -c '^new ext-source ' "$T/dispatch.log")" 'the next push replays admission rather than dispatching again'
+assert_equals 1 "$(grep -c '^ext-source ' "$T/spawn.log")" 'the saved start replays once'
+for id in live captain blocked; do
+  assert_no_grep "new ext-$id " "$T/dispatch.log" 'live tasks, captain items and unmet after gates never dispatch'
+done
+assert_equals 'direct source' "$("$G" export external | jq -r '[.goals[0].items[] | select(.state == "running") | .id] | join(" ")')" 'both admitted external tasks are marked running'
+show=$("$G" show external)
+assert_contains "$show" 'worker: ext-live (running); wait: on external:provider' 'show pairs the live worker with the external reason'
+assert_contains "$show" 'worker: ext-blocked (not running); waiting on: root; wait: on external:provider' 'show exposes an unstaffed waiting item'
+pass 'external waits start or queue linked work within headroom without duplicate or captain launches'
+
 echo '# all fm-goal-push tests passed'

@@ -73,8 +73,9 @@
 # CLI condition is pr:<url>, item:<id> (or item:<goal>/<id>), captain:<key>,
 # until:<epoch>, or external:<text>. A merged PR, done/dropped item, stamped
 # keyed captain resolution, or elapsed timer projects the wait as open while
-# driven. External waits stay manual and are stale after 60 min; unspecified
-# waits are stale after 30 min. The mark remains in the append-only history.
+# driven. External waits need owner or worker evidence and are stale after
+# 60 min; unspecified waits are stale after 30 min. The mark remains in the
+# append-only history. See fm-goal-push.sh for dispatch on external waits.
 # A progress mark carries a state, a stage, or both; the stage folds on
 # its own newest-wins clock, so a stage-only mark never changes the item's
 # state or since. A done mark on a drive item must name the PR it landed
@@ -154,7 +155,7 @@
 #   fm-goal.sh brief
 #   fm-goal.sh active [--driven]
 #   fm-goal.sh startable [--with-task-location]
-#   fm-goal.sh launch-links [task]
+#   fm-goal.sh launch-links [--goal-push] [task]
 #   fm-goal.sh export [<id>|--driven] [--with-drive-ready]
 #   fm-goal.sh exists <id>
 #   fm-goal.sh window <id> --since <epoch>
@@ -224,15 +225,18 @@
 # task behind it, see PROJECTION above) is startable like an open one.
 # `--with-task-location` appends local or other for home-scoped lane matching.
 #
-# `launch-links [task]` prints tab-separated task and verdict (startable,
-# blocked, or off) for linked items owned by this home. It uses local parent
-# goal records for secondmates, and refuses remote or unreadable routes.
+# `launch-links [--goal-push] [task]` prints tab-separated task and verdict
+# (startable, blocked, or off) for linked items owned by this home. It uses
+# local parent records for secondmates, and refuses remote or unreadable
+# routes. Only the scoped pusher view admits an otherwise eligible external
+# wait; it is not an ordinary automatic start.
 #
 # `ready` checks every drive item in scope, even when drive is OFF. It checks
 # the owner's written brief for unresolved tokens, or uses the same owner-local
 # source lint as the drafter (fm-goal-brief-lib.sh); it never writes a draft.
 # A path-safe brief-source names an alternate task directory in that same
-# home, not a launch task binding.
+# home. It supplies the task on a drive item's external wait only when no
+# task is already bound.
 # An unreachable owner is not checked and does not count as ready. Captain
 # items are outside the count, but a captain item gating drive work via after
 # or merge-after needs a captain-reason attesting to a captain-only action:
@@ -1375,6 +1379,10 @@ _fm_goal_fold_tasks() {
   local i=0
   while [ "$i" -lt "$FM_GOAL_ITEM_COUNT" ]; do
     [ -z "${FM_GOAL_M_TASKS[$i]}" ] || FM_GOAL_ITEMS_TASKS[i]=${FM_GOAL_M_TASKS[$i]}
+    if [ -z "${FM_GOAL_ITEMS_TASKS[$i]}" ] && [ "${FM_GOAL_ITEMS_CLASSES[$i]}" = drive ] &&
+       [ "${FM_GOAL_M_STATES[$i]}" = waiting ] && [[ "${FM_GOAL_M_ON[$i]-}" == external:* ]]; then
+      FM_GOAL_ITEMS_TASKS[i]=${FM_GOAL_ITEMS_BRIEF_SOURCES[$i]}
+    fi
     [ -z "${FM_GOAL_M_PRS[$i]}" ] || FM_GOAL_ITEMS_PRS[i]=${FM_GOAL_M_PRS[$i]}
     i=$((i + 1))
   done
@@ -1631,38 +1639,41 @@ _fm_goal_drive_readiness() {  # <registry-data> [owner filter]
   done
 }
 
-# 0 iff a running item's task is empty, missing in its owner's home, or
-# done/failed per the canonical read-only crew-state verdict. An unobservable
-# route or an unknown verdict is not proof of orphaning.
-_fm_goal_item_orphaned_running() {  # <idx> [state-dir] [data-dir]
+# Read-only crew verdict in the owner home, also when the item is waiting.
+# Unknown is not evidence that a live worker is absent.
+_fm_goal_item_worker() {  # <idx> [state-dir] [data-dir], sets FM_GOAL_WORKER
   local idx=$1 state=${2:-$FM_GOAL_STATE} data=${3:-$FM_GOAL_DATA}
-  local home config=$FM_GOAL_CONFIG task line verdict key
-  [ "${FM_GOAL_M_STATES[$idx]}" = running ] || return 1
+  local home config=$FM_GOAL_CONFIG task line key
+  FM_GOAL_WORKER=unknown
   task=${FM_GOAL_ITEMS_TASKS[$idx]}
-  [ -n "$task" ] || return 0
-  home=$(_fm_goal_item_task_home "$idx" "$data") || return 1
+  [ -n "$task" ] || { FM_GOAL_WORKER=none; return; }
+  home=$(_fm_goal_item_task_home "$idx" "$data") || return 0
   if [ -n "$home" ]; then
     state="$home/state" data="$home/data" config="$home/config"
-    [ -d "$state" ] && [ ! -L "$state" ] && [ ! -L "$data" ] && [ ! -L "$config" ] || return 1
-    [ ! -L "$state/$task.meta" ] && [ ! -L "$state/$task.status" ] || return 1
+    [ -d "$state" ] && [ ! -L "$state" ] && [ ! -L "$data" ] && [ ! -L "$config" ] || return 0
   else
     home=$FM_GOAL_HOME
   fi
-  [ "$( _fm_goal_regular_file_kind "$state/$task.meta" )" = 0 ] || return 0
+  [ ! -L "$state/$task.meta" ] && [ ! -L "$state/$task.status" ] || return 0
+  [ -e "$state/$task.meta" ] || { FM_GOAL_WORKER=none; return; }
+  _fm_goal_regular_file "$state/$task.meta" || return 0
   key="$state|$task"
-  if [ -n "${_FM_GOAL_CREW_STATE_VERDICTS[$key]+x}" ]; then
-    case "${_FM_GOAL_CREW_STATE_VERDICTS[$key]}" in done|failed) return 0 ;; esac
-    return 1
+  if [ -z "${_FM_GOAL_CREW_STATE_VERDICTS[$key]+x}" ]; then
+    line=$(FM_HOME="$home" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$data" FM_CONFIG_OVERRIDE="$config" \
+      FM_CREW_STATE_META_OVERRIDE='' FM_CREW_STATE_STATUS_OVERRIDE='' FM_CREW_STATE_NO_FORGE=1 \
+      "$FM_CREW_STATE_BIN" "$task" 2>/dev/null) || true
+    case "$line" in
+      'state: '*) FM_GOAL_WORKER=${line#state: }; FM_GOAL_WORKER=${FM_GOAL_WORKER%% *} ;;
+    esac
+    _FM_GOAL_CREW_STATE_VERDICTS[$key]=$FM_GOAL_WORKER
   fi
-  line=$(FM_HOME="$home" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$data" FM_CONFIG_OVERRIDE="$config" \
-    FM_CREW_STATE_META_OVERRIDE='' FM_CREW_STATE_STATUS_OVERRIDE='' FM_CREW_STATE_NO_FORGE=1 \
-    "$FM_CREW_STATE_BIN" "$task" 2>/dev/null) || true
-  verdict=unknown
-  case "$line" in
-    'state: '*) verdict=${line#state: }; verdict=${verdict%% *} ;;
-  esac
-  _FM_GOAL_CREW_STATE_VERDICTS[$key]=$verdict
-  case "$verdict" in done|failed) return 0 ;; esac
+  FM_GOAL_WORKER=${_FM_GOAL_CREW_STATE_VERDICTS[$key]}
+}
+
+_fm_goal_item_orphaned_running() {  # <idx> [state-dir] [data-dir]
+  [ "${FM_GOAL_M_STATES[$1]}" = running ] || return 1
+  _fm_goal_item_worker "$@"
+  case "$FM_GOAL_WORKER" in none|done|failed) return 0 ;; esac
   return 1
 }
 
@@ -1671,12 +1682,16 @@ _fm_goal_item_orphaned_running() {  # <idx> [state-dir] [data-dir]
 # stay behind the class, until and after gates: a captain item is never
 # startable, an item past its until never is, and an item with unmet after ids
 # waits.
-_fm_goal_item_startable() {  # <idx> [state-dir] [data-dir]
+_fm_goal_item_startable() {  # <idx> [state-dir] [data-dir] [--goal-push]
+  local task=${FM_GOAL_ITEMS_TASKS[$1]} state=${2:-$FM_GOAL_STATE}
   [ "$FM_GOAL_REC_DRIVE" = driven ] || return 1
   [ "${FM_GOAL_ITEMS_CLASSES[$1]}" = drive ] || return 1
   case "${FM_GOAL_M_STATES[$1]}" in
     open) ;;
-    running) _fm_goal_item_orphaned_running "$@" || return 1 ;;
+    running) _fm_goal_item_orphaned_running "$1" "${2-}" "${3-}" || return 1 ;;
+    waiting)
+      [ "${4-}" = --goal-push ] && [[ "${FM_GOAL_M_ON[$1]-}" == external:* ]] &&
+        fm_task_id_creation_valid "$task" && [ ! -e "$state/$task.meta" ] && [ ! -L "$state/$task.meta" ] || return 1 ;;
     *) return 1 ;;
   esac
   ! _fm_goal_item_expired "$1" || return 1
@@ -1895,7 +1910,7 @@ _fm_goal_show_stage_lines() {  # <idx> <now>
 
 fm_goal_render_show() {  # <id> [state-dir] [data-dir]
   local id=$1 state=${2:-$FM_GOAL_STATE} data=${3:-$FM_GOAL_DATA}
-  local now i startable landing line
+  local now i startable landing line worker
   now=$(date +%s)
   _fm_goal_open_record "$id" "$state" || return 1
   fm_goal_fold "$id" "$state" "$data" "$now"
@@ -1931,10 +1946,20 @@ fm_goal_render_show() {  # <id> [state-dir] [data-dir]
       line=$(_fm_goal_merge_pending "$i")
       printf '    merge-after: %s (pending: %s)\n' "${FM_GOAL_ITEMS_MERGE_AFTERS[$i]}" "${line:--}"
     fi
-    case "${FM_GOAL_M_STATES[$i]}:${FM_GOAL_WAIT_CLEARED[$i]-}" in
-      waiting:*) printf '    wait: %s\n' "$(_fm_goal_wait_label "$i")" ;;
-      open:1) printf '    wait cleared: %s\n' "${FM_GOAL_M_ON[$i]}" ;;
+    _fm_goal_item_worker "$i" "$state" "$data"
+    case "$FM_GOAL_WORKER" in
+      working) worker=running ;;
+      none|done|failed) worker='not running' ;;
+      parked|blocked|paused) worker="not running: $FM_GOAL_WORKER" ;;
+      *) worker='running unknown' ;;
     esac
+    line="    worker: ${FM_GOAL_ITEMS_TASKS[$i]:--} ($worker)"
+    [ -z "$FM_GOAL_WAITING" ] || line="$line; waiting on: $FM_GOAL_WAITING"
+    case "${FM_GOAL_M_STATES[$i]}:${FM_GOAL_WAIT_CLEARED[$i]-}" in
+      waiting:*) line="$line; wait: $(_fm_goal_wait_label "$i")" ;;
+      open:1) line="$line; wait cleared: ${FM_GOAL_M_ON[$i]}" ;;
+    esac
+    printf '%s\n' "$line"
     [ -z "${FM_GOAL_EVIDENCE[$i]}" ] || printf '    evidence: %s\n' "${FM_GOAL_EVIDENCE[$i]}"
     if [ -n "${FM_GOAL_M_ATS[$i]}" ]; then
       printf '    state: %s since %s (%s ago) - %s\n' \
@@ -3255,7 +3280,8 @@ cmd_startable() {
 }
 
 cmd_launch_links() {
-  local path id i task verdict now owner
+  local path id i task verdict now owner scope=''
+  if [ "${1-}" = --goal-push ]; then scope=$1; shift; fi
   [ "$#" -le 1 ] || _fm_goal_usage_error 'launch-links takes at most one task id'
   [ "$#" -eq 0 ] || fm_goal_id_valid "$1" || _fm_goal_usage_error 'unsafe task id'
   _fm_goal_owner_read_view || return 1
@@ -3273,7 +3299,7 @@ cmd_launch_links() {
       verdict=blocked
       if [ "$FM_GOAL_REC_DRIVE" = off ]; then
         verdict=off
-      elif _fm_goal_item_startable "$i"; then
+      elif _fm_goal_item_startable "$i" "$FM_GOAL_STATE" "$FM_GOAL_DATA" "$scope"; then
         verdict=startable
       fi
       printf '%s\t%s\n' "$task" "$verdict"
