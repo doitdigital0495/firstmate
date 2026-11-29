@@ -395,7 +395,13 @@ def export_goals(goal_home, ids, also_ids, exclude, scope, mates, state=None, *,
     return goals, dropped
 
 
+def deferred_until(kind, target, now):
+    """True when a wait is `until:<epoch>` and that date has not passed yet."""
+    return kind == 'until' and target.isdigit() and now < int(target)
+
+
 def waiting_goal_items(goals):
+    now = int(time.time())
     for goal in goals:
         agent_open = {item['id'] for item in goal['items']
                       if item['class'] != 'captain' and item.get('status', item['state']) not in CLOSED}
@@ -407,7 +413,8 @@ def waiting_goal_items(goals):
             explicit = item['state'] == 'waiting' and wait.startswith('captain:')
             if item['class'] == 'captain':
                 if ((kind in ('item', 'external') and target in agent_open)
-                        or not agent_open.isdisjoint(item.get('after') or [])):
+                        or not agent_open.isdisjoint(item.get('after') or [])
+                        or (item['state'] == 'waiting' and deferred_until(kind, target, now))):
                     continue
             elif not explicit:
                 continue
