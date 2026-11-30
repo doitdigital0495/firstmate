@@ -8,6 +8,8 @@ Modes (read-only on the firstmate homes and on the forge):
   audit waiting       cockpit-sync.py --captain-waiting --goal-home HOME [--out truth.json]
   verify a built page cockpit-sync.py --verify-page BUILT.html --out truth.json
   mark a page failed  cockpit-sync.py --banner-only "reason" --page LIVE.html
+  check a Task card   cockpit-sync.py --check-card < context.json   (prints one problem per line, exit 1 if any;
+                      what bin/fm-captain-hold.sh and bin/fm-goal.sh run before they write a Task card)
 
 Scope (environment fallbacks are shown where available; environment lists are comma separated):
   --goal-home DIR      COCKPIT_GOAL_HOME  home that owns the goal records (required for sync)
@@ -68,9 +70,11 @@ truth JSON (schema fm-cockpit-truth.v1; no timestamps, so an unchanged world wri
                built from one test, can the captain act now: a hold or captain goal item is a card only when
                no agent work stands before it (an open blocker that is not itself a captain call, or a goal
                item waiting on or after an unfinished agent item) and its card is complete: title, Purpose,
-               and either steps with a URL or click path plus the expected result (Task) or at least two
-               options each with its effect plus a recommendation (Question). Anything else is agent work for
-               the goal pusher, or an incomplete-captain-card defect; it is never rendered.
+               and either steps that each pass step_problems plus a quoted expected result (Task; the step
+               standard is in bin/fm-captain-hold.sh --help) or at least two options each with its effect plus
+               a recommendation (Question). Anything else is agent work for the goal pusher, or an
+               incomplete-captain-card defect that names the step and the missing part (a) to (e); it is
+               never rendered.
     entry      {key, aliases[], title, type: vraag|taak, about, question, goal_links:{id:title},
                 options[{value,label,detail}], recommendation, blocks[], sources[]}
     Taak adds  steps:{record key:[authored steps in order]}, expected
@@ -749,6 +753,61 @@ def captain_fields(row, context, *, task=False, fallback=''):
     return row
 
 
+# One owner of "is this Task step exact enough for a person who knows nothing". The check is a few regexes, no
+# model call. bin/fm-captain-hold.sh and bin/fm-goal.sh refuse a vague step at write time through --check-card,
+# and the renderer reports one as incomplete-captain-card; both use step_problems below.
+QUOTED = re.compile(r'"[^"\n]+"|\u201c[^\u201d\n]+\u201d')
+STEP_URL = re.compile(r'https://(?!(?:localhost|127\.|0\.0\.0\.0|10\.|192\.168\.|\[::1\]))[^\s"<>\u201c\u201d]{4,}', re.I)
+STEP_PATH = re.compile(r'[^\s>][^>\n]*\s>\s[^>\n]*[^\s>]')
+STEP_ACCOUNT = re.compile(r'\b(?:(?:signed|logged)[ -]in|(?:sign|log)[ -]?in)\s+(?:as|with|using)\s+\S+'
+                          r'|\bno\s+(?:sign|log)[ -]?in\b|\bwithout\s+(?:signing|logging)\s+in\b|\bnot\s+signed\s+in\b', re.I)
+STEP_SECRET = re.compile(r'\b(?:password|passwd|passcode|token|secret|api[ _-]?key)\s*(?::|=|is)\s*\S+', re.I)
+STEP_RESULT = re.compile(r'\b(?:you\s+(?:should\s+|will\s+|must\s+)?see|should\s+(?:see|show|read|display)|shows?|displays?|'
+                         r'reads?|says?|appears?|lists?|result)\b', re.I)
+STEP_ACT = re.compile(r'\b(?:click|press|tap|select|choose|tick|toggle|check|fill|type|enter|paste|upload|drag|switch)\b', re.I)
+STEP_ENTER = re.compile(r'\b(?:type|enter|fill|paste|input|write)\b', re.I)
+STEP_PARTS = {'a': 'full https:// URL (or Application > Menu > "Button" path)',
+              'b': 'account to sign in as', 'c': 'quoted label of each control',
+              'd': 'quoted text to enter', 'e': 'quoted result to see'}
+
+
+def step_problems(step):
+    """The parts (a) to (e) a Task step lacks, in order; empty when a person who knows nothing can follow it."""
+    step = re.sub(r'\bpress(?:es)?\s+enter\b', 'press the key', step, flags=re.I)
+    cue = STEP_RESULT.search(step)
+    action, result = (step[:cue.start()], step[cue.start():]) if cue else (step, '')
+    missing = []
+    web = STEP_URL.search(step)
+    if not web and not STEP_PATH.search(step):
+        missing.append('a')
+    if not STEP_ACCOUNT.search(step) or STEP_SECRET.search(step):
+        missing.append('b')
+    quotes = QUOTED.findall(action)
+    if not quotes and (STEP_ACT.search(action) or not web):
+        missing.append('c')
+    if STEP_ENTER.search(action) and len(quotes) < 2:
+        missing.append('d')
+    if not QUOTED.search(result):
+        missing.append('e')
+    return missing
+
+
+def card_step_problems(steps, expected):
+    """Plain-language problems of a Task card's steps and expected result; one item per failing step."""
+    if not steps:
+        return ['Steps']
+    out = []
+    for number, step in enumerate(steps, 1):
+        parts = step_problems(step)
+        if parts:
+            out.append(f'Step {number} lacks ' + ' and '.join(f'({p}) {STEP_PARTS[p]}' for p in parts))
+    if not expected:
+        out.append('Expected result')
+    elif not QUOTED.search(expected):
+        out.append('Expected result lacks (e) quoted heading, label, number or state')
+    return out
+
+
 def missing_captain_fields(row):
     missing = []
     if not row['title']:
@@ -756,13 +815,7 @@ def missing_captain_fields(row):
     if not row.get('has_context'):
         missing.append('Purpose')
     if row['type'] == 'taak':
-        steps = [s for texts in row['steps'].values() for s in texts]
-        if not steps:
-            missing.append('Steps')
-        elif not all(re.search(r'https?://\S+|\S\s+>\s+\S', step) for step in steps):
-            missing.append('URL or click path')
-        if not row.get('expected'):
-            missing.append('Expected result')
+        missing += card_step_problems([s for texts in row['steps'].values() for s in texts], row.get('expected'))
     else:
         if len(row['options']) < 2 or any(not option['label'] or not option['value'] for option in row['options']):
             missing.append('Options')
@@ -1212,9 +1265,10 @@ def defect_report(truth):
         rows = found.get(kind, [])
         if rows:
             owners = sorted({m.get('owner') or 'record owner' for m in rows})
-            keys = ', '.join(m['key'] for m in rows[:3]) + (f' (+{len(rows) - 3} more)' if len(rows) > 3 else '')
-            lines.append(f'{len(lines) + 1}. {kind} x{len(rows)}: {meaning}. owner: {", ".join(owners[:3])}'
-                         f'{" and more" if len(owners) > 3 else ""}. fix: {fix}. keys: {keys}')
+            why = (lambda m: f' ({m["text"]})') if kind == 'incomplete-captain-card' else (lambda m: '')
+            keys = ', '.join(m['key'] + why(m) for m in rows[:3]) + (f' (+{len(rows) - 3} more)' if len(rows) > 3 else '')
+            lines.append(f'{len(lines) + 1}. {kind} x{len(rows)}: {meaning}. keys: {keys}. owner: {", ".join(owners[:3])}'
+                         f'{" and more" if len(owners) > 3 else ""}. fix: {fix}')
     return lines
 
 
@@ -1337,6 +1391,7 @@ def main(argv=None):
     parser.add_argument('--page', type=Path)
     parser.add_argument('--verify-page', type=Path)
     parser.add_argument('--banner-only', metavar='REASON')
+    parser.add_argument('--check-card', action='store_true')
     parser.add_argument('--section', action='append')
     parser.add_argument('--ignore-question', action='append')
     args = parser.parse_args(argv)
@@ -1344,6 +1399,14 @@ def main(argv=None):
     args.home = args.home or env_list('COCKPIT_HOMES')
     args.scope = args.scope or env_list('COCKPIT_SCOPE')
     try:
+        if args.check_card:
+            card = json.loads(sys.stdin.read() or 'null')
+            if not isinstance(card, dict):
+                raise SyncError('--check-card reads one captain-card context JSON object on stdin')
+            problems = card_step_problems([str(x) for x in card.get('steps') or []], card.get('expected')) \
+                if card.get('action') is True else []
+            print('\n'.join(problems))
+            return 1 if problems else 0
         if args.banner_only is not None:
             if not args.page:
                 parser.error('--banner-only needs --page')

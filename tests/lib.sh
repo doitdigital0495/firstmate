@@ -439,7 +439,7 @@ fm_test_add_goal_cards() {  # <fixture items file>
   local cards
   cards=$(awk '/^captain-card / { seen[$2]=1 }
     /^item / && /\[class=captain\]/ && match($0, /\[id=[^]]+\]/) { ids[++n]=substr($0, RSTART+4, RLENGTH-5) }
-    END { for (i=1;i<=n;i++) if (!seen[ids[i]]) print "captain-card " ids[i] " {\"about\":\"The sample is ready for your check.\",\"purpose\":\"The crew can finish once you confirm it.\",\"action\":true,\"steps\":[\"Demo > Preview: open the sample.\"],\"expected\":\"The sample is visible.\"}" }
+    END { for (i=1;i<=n;i++) if (!seen[ids[i]]) print "captain-card " ids[i] " {\"about\":\"The sample is ready for your check.\",\"purpose\":\"The crew can finish once you confirm it.\",\"action\":true,\"steps\":[\"Open https://demo.example.ts.net/preview signed in as the Demo admin and click \\\"Open sample\\\". You should see the heading \\\"Sample\\\".\"],\"expected\":\"The page shows the heading \\\"Sample\\\".\"}" }
   ' "$1") || return 1
   [ -z "$cards" ] || printf '%s\n' "$cards" >> "$1"
 }

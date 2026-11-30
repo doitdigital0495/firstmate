@@ -689,7 +689,7 @@ _fm_goal_read_error() {  # <reason> - records why and fails the load
 
 # Resolve display metadata after the item identities and classes are known.
 _fm_goal_load_captain_cards() {
-  local idx id json rows
+  local idx id json rows problems
   [ "$#" -gt 0 ] || return 0
   rows=$(printf '%s\n' "$@" | jq -rR -L "$FM_GOAL_DIR" '
     include "fm-captain-question-context";
@@ -709,6 +709,8 @@ _fm_goal_load_captain_cards() {
     idx=$(_fm_goal_index_of "$id") || { _fm_goal_read_error "captain-card for unknown item: $id"; return 1; }
     [ "${FM_GOAL_ITEMS_CLASSES[$idx]}" = captain ] && [ -z "${FM_GOAL_ITEMS_CARDS[$idx]-}" ] \
       || { _fm_goal_read_error "duplicate or non-captain captain-card: $id"; return 1; }
+    problems=$(printf '%s' "$json" | python3 -I "$FM_GOAL_DIR/../tools/cockpit/cockpit-sync.py" --check-card 2>&1) || {
+      _fm_goal_read_error "captain-card $id: steps are not exact enough for a person who knows nothing, so the card would never be shown: ${problems//$'\n'/; } (standard: STEP STANDARD in bin/fm-captain-hold.sh --help)"; return 1; }
     FM_GOAL_ITEMS_CARDS[idx]=$json
   done <<< "$rows"
 }

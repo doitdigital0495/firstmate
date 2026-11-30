@@ -131,9 +131,27 @@
 # board marks it as needing a plain-language explanation.
 # Fresh holds require complete context. A Question requires at least two options
 # and a recommendation. A Task (`action: true`) instead requires `steps` (an
-# ordered list, each with an HTTP(S) URL or named click path such as
-# `Demo > Organisation`) and `expected` (the result you should see).
-# An action cannot carry a recommendation or deadline default.
+# ordered list) and `expected` (the result you should see, with its exact text
+# in quotes). An action cannot carry a recommendation or deadline default.
+# STEP STANDARD (the one owner; the cockpit skills only point here): write every
+# step for a person who knows nothing, so he can do it without guessing. One step
+# states all of: (a) the full https:// URL to open (the tailnet URL for anything we
+# host, never localhost or a private address; for a non-web action the exact
+# application, menu path with > and button label), (b) the account to be signed in
+# as, by role or login name and never a secret value, or "no sign-in", (c) the
+# exact visible label of every control to click or field to fill, in quotes, in
+# the order he meets them, (d) the exact text or value to enter, in quotes, when
+# any, and (e) the exact result he should see afterwards, in quotes (heading,
+# label, number or state), introduced by "you should see", "shows", "displays" or
+# "appears". `hold` and `correct-card` refuse a vague step (and the cockpit never
+# renders one) with its step number and the missing part, a to e. The check is a
+# few regexes in tools/cockpit/cockpit-sync.py (`--check-card`), not a judgement.
+#   Good: Open https://miko.example.ts.net/admin signed in as the Miko admin
+#     (login "admin"), click "Instellingen", then "Betalingen"; in the field
+#     "Merchant ID" enter "test-123" and click "Opslaan". You should see the
+#     heading "Betaling opgeslagen".
+#   Refused: "Go to settings and check that it works." (no URL, account, quoted
+#     label or quoted result: lacks a, b, c and e.)
 # `correct-card` is the one way to fix a card's text at the source. It replaces
 # the active context of an open captain call with the new, fully validated
 # context, in the same lifecycle (same hold stamp, lapse and category), and
@@ -1436,6 +1454,17 @@ require_captain_card() {  # <normalized context>
   problem=$(jq -r -L "$SCRIPT_DIR" 'include "fm-captain-question-context";
     fm_captain_card_problem // ""' <<< "$1") || fail 'cannot validate captain card'
   [ -z "$problem" ] || fail "missing or incomplete captain card field: $problem"
+  require_exact_steps "$1"
+}
+
+# One owner of the Task step standard: tools/cockpit/cockpit-sync.py --check-card (also what the cockpit renders by).
+require_exact_steps() {  # <normalized context>
+  local problems
+  command -v python3 >/dev/null 2>&1 || fail 'python3 is required to check the steps of a Task card'
+  problems=$(printf '%s' "$1" | python3 -I "$SCRIPT_DIR/../tools/cockpit/cockpit-sync.py" --check-card) || {
+    [ -n "$problems" ] || fail 'cannot check the steps of the Task card'
+    fail "the Task card's steps are not exact enough for a person who knows nothing, so it would never be shown: ${problems//$'\n'/; }. Write each step as in the STEP STANDARD of fm-captain-hold.sh --help"
+  }
 }
 
 command_hold() {
@@ -3276,6 +3305,7 @@ command_correct_card() {  # <task-id> --context-file <path>
     || fail "cannot bind the corrected context to the hold lifecycle"
   printf '%s' "$new" | jq -e -L "$SCRIPT_DIR" 'include "fm-captain-question-context"; fm_question_valid(true)' >/dev/null \
     || fail "question context requires a valid hold lifecycle"
+  require_exact_steps "$QUESTION_CONTEXT"
   stamp=${body%%$'\n'*}
   rest=${body#*$'\n'}
   case "$stamp" in 'Captain hold set: '*) : ;; *) fail "task $id does not start with its hold stamp; owner review required" ;; esac

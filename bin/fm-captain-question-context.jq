@@ -106,14 +106,12 @@ def fm_question_explanation_problem:
     then "markup"
   elif any((.options // [])[]; .detail == null) then "option"
   else null end;
-# Authoring only: older contexts remain readable. A click path uses > separators.
+# Authoring only: older contexts remain readable. What makes a step exact is owned by tools/cockpit/cockpit-sync.py (--check-card).
 def fm_captain_card_problem:
   if .about == null then "about (shown as Purpose)"
   elif .purpose == null then "purpose (shown as Purpose)"
   elif .action == true then
     if ((.steps // []) | length) == 0 then "steps (Stappen)"
-    elif any(.steps[]; test("https?://[^[:space:]]+|[^>[:space:]][^>]*[[:space:]]>[[:space:]][^>]*[^>[:space:]]") | not)
-      then "step destination (URL or click path with > separators)"
     elif .expected == null then "expected (Verwacht resultaat)"
     else null end
   elif ((.options // []) | length) < 2 then "options (Opties; at least two)"
