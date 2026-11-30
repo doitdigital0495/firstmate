@@ -2763,6 +2763,118 @@ SH
   pass "a captured board answer is published on the parent channel once per round"
 }
 
+test_board_orders_are_queued_before_the_existing_wake() {
+  local parent mate sid stub out receipt key1 key2 start elapsed
+  parent=$(make_home order-parent)
+  mate=$(make_home order-mate)
+  sid=lavish-b0a4d0000000aa44
+  key1=fm-order-b0a4d0000000aa44-1-1
+  key2=fm-order-b0a4d0000000aa44-1-2
+  printf 'order-mate\n' > "$mate/.fm-secondmate-home"
+  printf 'schema=fm-secondmate-parent.v1\nroute=local\nparent_home=%s\n' "$parent" > "$mate/.fm-secondmate-parent"
+  fm_test_track_procevent_home "$mate" "$mate/procevent-claims"
+  stub="$mate/order-source.sh"
+  cat > "$stub" <<'SH'
+#!/usr/bin/env bash
+perl -MTime::HiRes=time -e 'printf "%.6f\n", time' > "${0%/*}/capture-time"
+cat <<'OUT'
+session:
+  status: ended
+  session_ended: true
+prompts[3]{tag,text,prompt}:
+  "choice","Route the order","Context data: {\"schema\":\"fm-bearings-answer.v1\",\"question\":\"sample-order\",\"selection\":\"\",\"note\":\"FIRSTMATE, please fix goal driving\"}"
+  "message","","Firstmate, please record evidence for the dispatch"
+  "message","","Thanks for looking into this"
+OUT
+SH
+  chmod +x "$stub"
+  run_procevent "$mate" register lavish "$sid" -- "$stub" >/dev/null || fail 'register order source'
+  out=$(run_procevent "$mate" start "$sid" 2>&1) || fail "order capture did not complete: $out"
+  start=$(cat "$mate/capture-time")
+  elapsed=$(perl -MTime::HiRes=time -e 'printf "%.3f", time - shift' "$start")
+  for key in "$key1" "$key2"; do
+    assert_contains "$(tasks_in "$parent" show "$key" --full)" 'state: queued' "order $key was not queued in main"
+    assert_contains "$(cat "$parent/state/order-mate.status")" "Order queued: $key" 'the existing board wake lost the task id'
+  done
+  assert_contains "$(tasks_in "$parent" show "$key1" --full)" 'fix goal driving' 'order body was lost'
+  receipt=$(run_lavish "$mate" read "$mate/state/procevent-inbox/$sid.1.result")
+  assert_contains "$receipt" "Order queued: $key1" 'board answer record omitted the structured order task id'
+  assert_contains "$receipt" "Order queued: $key2" 'board answer record omitted the freeform order task id'
+  assert_contains "$(tasks_in "$mate" list --state queued)" 'count: 0' 'the mate queue gained an order'
+  assert_contains "$(tasks_in "$parent" list --state queued)" 'count: 2' 'plain feedback became a task'
+  run_procevent "$mate" reconcile >/dev/null || fail 'could not reannounce pending capture'
+  assert_contains "$(tasks_in "$parent" list --state queued)" 'count: 2' 'capture replay duplicated orders'
+  assert_equals 1 "$(wc -l < "$parent/state/order-mate.status" | tr -d ' ')" 'replay duplicated the board wake'
+  pass "addressed board orders were queued in main and acknowledged on the existing wake within ${elapsed}s (capture-to-runner-exit upper bound)"
+}
+
+test_follow_up_refused_and_swept() {
+  local home out record id body stub sid=lavish-b0a4d0000000aa45
+  home=$(make_home follow-up-sweep)
+  out=$(run_captain "$home" hold denied --title 'Follow-up from old-worker' \
+    --category captain-only-fact --reason 'review a loose end' 2>&1) && fail 'follow-up hold was accepted'
+  assert_contains "$out" 'NO FOLLOW-UP BACKLOG' 'refusal did not cite policy'
+  assert_contains "$(tasks_in "$home" list --state queued)" 'count: 0' 'refusal left a queued row'
+  for id in obsolete-call pending-call captured-call live-call recent-call normal-call; do
+    body='Captain hold set: 2020-01-01T00:00:00Z'
+    case "$id" in
+      pending-call) body+=$'\n\nResolution recorded by fm-captain-hold.\nResolution mode: answered\n\nCaptain decision:\nProceed' ;;
+      live-call) body+=$'\n\nOrigin: active-work' ;;
+      recent-call) body="Captain hold set: $(date -u +%Y-%m-%dT%H:%M:%SZ)" ;;
+    esac
+    tasks_in "$home" add "$id" "$id" --kind captain --body "$body" >/dev/null || fail "seed $id"
+    if [ "$id" = normal-call ]; then
+      tasks_in "$home" hold "$id" --kind captain --reason 'Real captain decision' >/dev/null || fail "seed hold $id"
+    else
+      tasks_in "$home" hold "$id" --kind captain --reason 'Follow-up from former-worker' >/dev/null || fail "seed hold $id"
+    fi
+  done
+  tasks_in "$home" add active-work 'Work not yet landed' --kind ship --start >/dev/null || fail 'seed linked work'
+  tasks_in "$home" add existing-followup 'Follow-up from former-worker' --kind captain >/dev/null || fail 'seed existing row'
+  out=$(run_captain "$home" hold existing-followup --category captain-only-fact --reason 'review a loose end' 2>&1) \
+    && fail 'an existing follow-up row became a captain hold'
+  assert_contains "$out" 'NO FOLLOW-UP BACKLOG' 'existing row bypassed the refusal'
+  stub="$home/captured-answer.sh"
+  cat > "$stub" <<'SH'
+#!/usr/bin/env bash
+cat <<'OUT'
+session:
+  status: ended
+  session_ended: true
+prompts[1]{tag,text,prompt}:
+  "choice","Proceed","Context data: {\"schema\":\"fm-bearings-answer.v1\",\"question\":\"captured-call\",\"selection\":\"proceed\",\"note\":\"\"}"
+OUT
+SH
+  chmod +x "$stub"
+  fm_test_track_procevent_home "$home" "$home/procevent-claims"
+  run_procevent "$home" register lavish "$sid" -- "$stub" >/dev/null || fail 'register pending answer'
+  run_procevent "$home" start "$sid" >/dev/null || fail 'capture answer before intake'
+  printf '%s\n' 'needs-decision [key=old-key] [at=1577836800]: obsolete question' \
+    'needs-decision [key=linked-key] [at=1577836800]: waiting for active-work to land' \
+    'needs-decision [key=pending-call] [at=1577836800]: recorded answer not yet applied' \
+    "needs-decision [key=recent-key] [at=$(date +%s)]: recent question" \
+    'needs-decision [key=unknown-age]: no trustworthy time' > "$home/state/retired.status"
+  out=$(FM_HOME="$home" "$ROOT/bin/fm-holds-sweep.sh") || fail "sweep preview failed: $out"
+  assert_contains "$out" 'would close hold: obsolete-call' 'preview missed the obsolete hold'
+  assert_contains "$out" 'would close decision: retired/old-key' 'preview missed the stale key'
+  assert_contains "$out" 'apply=0 holds=1 decisions=1' 'preview included a protected record'
+  assert_contains "$(tasks_in "$home" show obsolete-call)" 'state: queued' 'dry-run closed the hold'
+  assert_no_grep 'resolved' "$home/state/retired.status" 'dry-run closed the key'
+  out=$(FM_HOME="$home" "$ROOT/bin/fm-holds-sweep.sh" --apply) || fail "sweep apply failed: $out"
+  assert_contains "$out" 'apply=1 holds=1 decisions=1' 'apply did not match the preview'
+  record=$(printf '%s\n' "$out" | sed -n 's/^record: //p')
+  case "$record" in "$home/data/holds-sweep-"????-??-??.*) ;; *) fail "no dated sweep record: $out" ;; esac
+  assert_equals $'decision\tretired/old-key\nhold\tobsolete-call' "$(cat "$record")" 'dated sweep record lost or added closures'
+  assert_contains "$(tasks_in "$home" show obsolete-call --full)" 'state: done' 'apply did not close the hold'
+  assert_grep 'resolved [key=old-key]' "$home/state/retired.status" 'apply did not close the stale key'
+  for id in pending-call captured-call live-call recent-call normal-call; do
+    assert_contains "$(tasks_in "$home" show "$id" --full)" 'hold_kind: captain' "apply touched protected $id"
+  done
+  assert_contains "$(tasks_in "$home" show active-work --full)" 'state: in_flight' 'apply touched unlanded work'
+  assert_contains "$(FM_HOME="$home" "$ROOT/bin/fm-holds-sweep.sh")" 'apply=0 holds=0 decisions=0' 'repeat preview did not converge'
+  pass 'synthetic sweep: dry-run listed 1 follow-up hold and 1 stale decision; apply closed exactly those two'
+}
+
 # The intake is channel-agnostic, so chat must reach it the same way a captured
 # review does - for a task-id key, and for a legacy composed identity.
 test_chat_channel_feeds_the_same_keyed_answer_intake() {
@@ -6131,6 +6243,8 @@ test_structured_context_keeps_origin_and_encoded_reason() {
   pass "structured question headers, inventory origins and encoded reasons coexist"
 }
 
+test_board_orders_are_queued_before_the_existing_wake
+test_follow_up_refused_and_swept
 test_deadline_default_refuses_ineligible_calls
 test_deadline_default_due_and_applied_as_not_the_captains_words
 test_defaults_due_cache_serves_the_live_clock_and_follows_the_backlog

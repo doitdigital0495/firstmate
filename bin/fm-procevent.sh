@@ -930,6 +930,13 @@ publish_result() {  # <result-file>
   owner_task=$(fm_procevent_result_owner_task "$result" 2>/dev/null || true)
   fm_procevent_source_lock_acquire "$id" || return 1
   if ! fm_procevent_is_handled "$STATE" "$id" "$seq"; then
+    if [ "$adapter" = lavish ] && [ ! -e "${result%.result}.extension" ]; then
+      "$SCRIPT_DIR/fm-procevent-lavish.sh" record-orders "$id" "$seq" "$result" \
+        || printf 'order-record-failed: %s sequence %s (see captured result)\n' "$id" "$seq" >&2
+      if publish_parent_event "$adapter" "$id" "$result"; then
+        printf 'parent-event-published: %s\n' "$id"
+      fi
+    fi
     if [ -n "$owner_task" ]; then
       if adapter_result_is_terminal "$adapter" "$result"; then
         message="Lavish review result $id sequence $seq is terminal at $result. Read it with bin/fm-procevent-lavish.sh read $result, stop and conclude the review, and do not re-arm the board. The board stays yours until you acknowledge this round with bin/fm-procevent.sh handled $id $seq, which retires it."
@@ -1546,11 +1553,6 @@ EOF
     && feed_keyed_answers "$adapter" "$id" "$durable"; then
     printf 'answers-fed: %s\n' "$id"
   fi
-  if [ "$extension_owner" -eq 0 ] \
-    && publish_parent_event "$adapter" "$id" "$durable"; then
-    printf 'parent-event-published: %s\n' "$id"
-  fi
-
   # A self-announcing adapter's autohandle announces through its own durable
   # downstream channel, so publication waits until after application and covers
   # only what remains unhandled; every other adapter keeps the strict

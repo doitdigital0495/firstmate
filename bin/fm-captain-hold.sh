@@ -41,6 +41,7 @@
 #   fm-captain-hold.sh open <task-id> [--identity] [--distinguish-absent]
 #   fm-captain-hold.sh answered <task-id>  (read-only; a completed call with the captain's own answer)
 #   fm-captain-hold.sh diverged [--close-mirror]
+#   fm-captain-hold.sh sweep [--apply]  (bin/fm-holds-sweep.sh owns the CLI)
 #   fm-captain-hold.sh call-budget [--count]
 #   fm-captain-hold.sh reconcile list
 #   fm-captain-hold.sh reconcile close <task-id> --evidence-file <path>
@@ -1440,7 +1441,7 @@ require_captain_card() {  # <normalized context>
 command_hold() {
   local id=${1:-} title='' reason='' repo='' origin='' until='' show state existing_title body='' hold_kind hold_set occurrence
   local existing_hold_kind='' existing_held='' preserve_hold_set=0 stored_reason original_body='' hold_status=0
-  local context_file='' QUESTION_CONTEXT='' category='' recorded_category=''
+  local context_file='' QUESTION_CONTEXT='' category='' recorded_category='' add_args
   [ "$#" -ge 1 ] || { usage >&2; exit 2; }
   shift
   while [ "$#" -gt 0 ]; do
@@ -1458,6 +1459,9 @@ command_hold() {
   done
   validate_slug task-id "$id"
   [ -n "$reason" ] || fail "reason must not be empty"
+  if (shopt -s nocasematch; [[ "$title" == 'Follow-up from '* || "$reason" == 'Follow-up from '* ]]); then
+    fail 'NO FOLLOW-UP BACKLOG: do not file or hold worker follow-ups; triage them at close'
+  fi
   if [ -n "$category" ]; then
     valid_hold_category "$category" \
       || fail "--category must be one of: $CAPTAIN_HOLD_CATEGORY_LIST (got: $category); $CAPTAIN_HOLD_CATEGORY_GATE"
@@ -1492,12 +1496,15 @@ command_hold() {
       || fail "task $id is already closed; a new captain call needs its own task"
     existing_hold_kind=$(show_field_value "$show" hold_kind)
     existing_held=$(show_field_value "$show" held)
+    existing_title=$(show_field_value "$show" title)
+    if (shopt -s nocasematch; [[ "$existing_title" == 'Follow-up from '* ]]); then
+      fail 'NO FOLLOW-UP BACKLOG: do not hold worker follow-ups; triage them at close'
+    fi
     if [ "$existing_hold_kind" = captain ] && [ "$existing_held" = yes ]; then
       preserve_hold_set=1
     fi
     require_future_default_date "$hold_set" "$preserve_hold_set" "$(show_field "$show" body)"
     if [ -n "$title" ]; then
-      existing_title=$(show_field_value "$show" title)
       [ "$existing_title" = "$title" ] || fail "existing task $id has a different title"
     fi
     if [ "$preserve_hold_set" = 1 ]; then
@@ -1530,13 +1537,10 @@ command_hold() {
     # tasks-axi add never passes --due. Beads due.required would refuse this
     # create, and captain holds have no due semantics, so waive it for this
     # call only. --kind captain stays metadata; Beads native type is task.
-    if [ -n "$body" ]; then
-      BD_DUE_REQUIRED=false tasks_axi add "$id" "$title" --kind captain --repo "$repo" --body "$body" >/dev/null \
-        || fail "could not create task $id"
-    else
-      BD_DUE_REQUIRED=false tasks_axi add "$id" "$title" --kind captain --repo "$repo" >/dev/null \
-        || fail "could not create task $id"
-    fi
+    add_args=(add "$id" "$title" --kind captain --repo "$repo")
+    [ -z "$body" ] || add_args+=(--body "$body")
+    BD_DUE_REQUIRED=false "$SCRIPT_DIR/fm-tasks-axi.sh" "${add_args[@]}" >/dev/null \
+      || fail "could not create task $id"
   fi
   # Publish the timestamp before the captain-hold annotation. A concurrent
   # snapshot may see the harmless stamp by itself, but can never see a newly
@@ -2770,6 +2774,167 @@ list_has_line() {  # <newline-separated-list> <value>
   esac
 }
 
+# Snapshot the backlog and outstanding capture inputs. A missing answer or
+# backlink is evidence only when the corresponding inventory could be read.
+sweep_inputs() {
+  local data goals result rows id rest meta dir pending adapter count
+  data=$(fm_backlog_data_absolute "$DATA") || return 1
+  SWEEP_ROWS=$(fm_backlog_row_list "$data" --fields body,blocked_by,links) || return 1
+  count=$(awk -F, '/^  [A-Za-z0-9._-]+,(queued|in_flight|done),/ {n++} END {print n+0}' <<< "$SWEEP_ROWS") || return 1
+  grep -Fxq "count: $count" <<< "$SWEEP_ROWS" || return 1
+  SWEEP_OPEN=$(awk -F, '/^  [A-Za-z0-9._-]+,/ && $2 != "done" {print substr($1,3)}' <<< "$SWEEP_ROWS") || return 1
+  goals=$("$SCRIPT_DIR/fm-goal.sh" launch-links) || return 1
+  SWEEP_WORK=$(printf '%s\n' "$goals" | awk -F '\t' 'NF == 2 && $2 != "off" {print $1}')
+  for meta in "$STATE"/*.meta; do
+    [ -e "$meta" ] || [ -L "$meta" ] || continue
+    id=${meta##*/}; SWEEP_WORK="$SWEEP_WORK"$'\n'"${id%.meta}"
+  done
+  for dir in "$DATA"/*; do
+    [ -d "$dir" ] || [ -L "$dir" ] || continue
+    SWEEP_WORK="$SWEEP_WORK"$'\n'"${dir##*/}"
+  done
+  SWEEP_ANSWERS=''
+  pending=$(fm_procevent_pending "$STATE") || return 1
+  while IFS= read -r result; do
+    [ -n "$result" ] || continue
+    adapter=$(fm_procevent_result_adapter "$result") || return 1
+    [ "$adapter" = lavish ] || continue
+    rows=$("$SCRIPT_DIR/fm-procevent-lavish.sh" answers "$result") || return 1
+    while IFS=$'\t' read -r id rest; do
+      [ -n "$id" ] || continue
+      SWEEP_ANSWERS="$SWEEP_ANSWERS"$'\n'"$id"
+    done <<< "$rows"
+  done <<< "$pending"
+}
+
+# Do not expire a record that owns work, names live work, or is named by
+# another live backlog row. Unclear links go to manual triage, not the sweep.
+sweep_unlinked() {  # <sweep-record-id or empty> <identity> <text>
+  local self=$1 id=$2 text=$3 token refs
+  refs=$(printf '%s\n' "$SWEEP_ROWS" | LC_ALL=C awk -F, -v id="$id" -v self="$self" '
+    /^  [A-Za-z0-9._-]+,/ && $2 != "done" && substr($1,3) != self {
+      n = split($0, words, /[^A-Za-z0-9._-]+/)
+      for (i = 1; i <= n; i++) {
+        sub(/[.]+$/, "", words[i]); if (words[i] == id) { print "linked"; exit }
+      }
+    }') || return 1
+  [ -z "$refs" ] || return 1
+  while IFS= read -r token; do
+    [ -n "$token" ] && [ "$token" != "$self" ] || continue
+    if list_has_line "$SWEEP_WORK" "$token" || list_has_line "$SWEEP_OPEN" "$token"; then return 1; fi
+  done < <(printf '%s\n%s\n' "$id" "$text" | LC_ALL=C tr -cs 'A-Za-z0-9._-' '\n' | sed 's/[.]*$//' | sort -u)
+  [ -z "$self" ] || ! list_has_line "$SWEEP_WORK" "$self"
+}
+
+sweep_follow_up() {  # <task-id>
+  local id=$1 show body title reason stamp epoch origin links
+  task_show "$id" || return 1
+  show=$TASK_SHOW_OUTPUT
+  [ "$(show_field "$show" state)" = queued ] && [ "$(show_field_value "$show" kind)" = captain ] \
+    && [ "$(show_field_value "$show" hold_kind)" = captain ] || return 1
+  [ -z "$(show_field_value "$show" pr)" ] || return 1
+  title=$(show_field_value "$show" title) || return 1
+  reason=$(show_field_value "$(printf '%s\n' "$show" | fm_hold_reason_decode_stream)" hold_reason) || return 1
+  (shopt -s nocasematch; [[ "$title" == 'Follow-up from '* || "$reason" == 'Follow-up from '* ]]) || return 1
+  body=$(show_field_value "$show" body) || return 1
+  ! body_has_resolution_record "$body" || return 1
+  [ ! -e "$RECONCILE_DIR/$id.request" ] && [ ! -L "$RECONCILE_DIR/$id.request" ] || return 1
+  ! list_has_line "$SWEEP_ANSWERS" "$id" || return 1
+  stamp=$(body_hold_set_timestamp "$body")
+  case "$stamp" in ????-??-??) stamp="${stamp}T23:59:59Z" ;; esac
+  epoch=$(fm_utc_iso_to_epoch "$stamp") || return 1
+  [ "$epoch" -lt "$SWEEP_CUTOFF" ] || return 1
+  origin=$(body_hold_origin "$body")
+  links=$(show_field "$show" links; show_field "$show" blocked_by)
+  sweep_unlinked "$id" "$id" "$title $reason $origin $links $body"
+}
+
+sweep_decisions() {  # <status-path>
+  local log=$1 owner rows key verb epoch note line mirror_id legacy
+  owner=${log##*/}; owner=${owner%.status}
+  fm_task_id_path_safe "$owner" || return 0
+  [ -f "$log" ] && [ ! -L "$log" ] || return 0
+  list_has_line "$SWEEP_WORK" "$owner" && return 0
+  sweep_unlinked '' "$owner" '' || return 0
+  rows=$(status_open_decisions "$log" '' timed) || return 1
+  while IFS=$'\t' read -r key verb epoch note; do
+    [ "$verb" = needs-decision ] || continue
+    case "$epoch" in ''|*[!0-9]*) continue ;; esac
+    [ "$epoch" -lt "$SWEEP_CUTOFF" ] || continue
+    legacy="$owner-decision-$key"
+    mirror_id=''
+    if [[ "$key" =~ ^captain-hold-([A-Za-z0-9._-]+)-[1-9][0-9]*$ ]]; then mirror_id=${BASH_REMATCH[1]}; fi
+    if list_has_line "$SWEEP_ANSWERS" "$key" || list_has_line "$SWEEP_ANSWERS" "$legacy" \
+      || { [ -n "$mirror_id" ] && list_has_line "$SWEEP_ANSWERS" "$mirror_id"; }; then continue; fi
+    sweep_unlinked '' "$key" "$note $legacy $mirror_id" || continue
+    line=$(status_stamp_line "resolved [key=$key]: swept stale decision; no linked live work or pending captain answer")
+    _fm_decision_key_transition_allowed "$key" "swept stale decision; no linked live work or pending captain answer" || continue
+    if [ "$SWEEP_APPLY" = 1 ]; then
+      printf '\n%s\n' "$line" >> "$log" || return 1
+    fi
+    sweep_record decision "$owner/$key"
+  done <<< "$rows"
+}
+
+sweep_record() {
+  if [ "$SWEEP_APPLY" = 1 ]; then
+    printf '%s\t%s\n' "$1" "$2" >> "$SWEEP_RECORD" || fail "closed $2 but could not write $SWEEP_RECORD"
+    printf 'closed %s: %s\n' "$1" "$2"
+  else
+    printf 'would close %s: %s\n' "$1" "$2"
+  fi
+  case "$1" in
+    hold) SWEEP_HOLDS=$((SWEEP_HOLDS + 1)) ;;
+    decision) SWEEP_DECISIONS=$((SWEEP_DECISIONS + 1)) ;;
+  esac
+}
+
+command_sweep() {
+  local id log ids cutoff_now SWEEP_APPLY=0 SWEEP_RECORD='' SWEEP_HOLDS=0 SWEEP_DECISIONS=0
+  local SWEEP_ROWS='' SWEEP_OPEN='' SWEEP_WORK='' SWEEP_ANSWERS='' SWEEP_CUTOFF
+  case "$#:${1-}" in 0:) ;; 1:--apply) SWEEP_APPLY=1 ;; *) fail 'usage: fm-holds-sweep.sh [--apply]' ;; esac
+  # shellcheck source=bin/fm-procevent-lib.sh disable=SC1091
+  . "$SCRIPT_DIR/fm-procevent-lib.sh"
+  require_tasks_axi
+  cutoff_now=$(date -u +%s) || fail 'cannot read the clock'
+  SWEEP_CUTOFF=$((cutoff_now - 86400))
+  ids=$(open_captain_task_ids) || fail 'cannot read captain holds; nothing changed'
+  sweep_inputs || fail 'cannot verify live work or pending answers; nothing changed'
+  if [ "$SWEEP_APPLY" = 1 ]; then
+    SWEEP_RECORD=$(umask 077; mktemp "$DATA/holds-sweep-$(date -u +%F).XXXXXX") || fail 'cannot create sweep record'
+    printf 'record: %s\n' "$SWEEP_RECORD"
+  fi
+  # Process keys before holds so applying cannot make additional keys eligible
+  # by removing a hold that the dry run would still see as live.
+  for log in "$STATE"/*.status; do
+    [ -f "$log" ] && [ ! -L "$log" ] || continue
+    if [ "$SWEEP_APPLY" = 1 ]; then
+      id=${log##*/}; id=${id%.status}
+      fm_task_id_path_safe "$id" || continue
+      sweep_unlinked '' "$id" '' || continue
+      grep -q 'needs-decision' "$log" || continue
+      acquire_task_control_lock "$id"
+      sweep_inputs || fail "cannot recheck live work or pending answers for $id"
+    fi
+    sweep_decisions "$log" || fail "cannot sweep $log"
+    release_task_control_lock
+  done
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    sweep_follow_up "$id" || continue
+    if [ "$SWEEP_APPLY" = 1 ]; then
+      acquire_task_control_lock "$id"
+      sweep_inputs || fail "cannot recheck live work or pending answers for $id"
+      if ! sweep_follow_up "$id"; then release_task_control_lock; continue; fi
+      tasks_axi 'done' "$id" --note 'Swept obsolete follow-up; no captain answer recorded' >/dev/null \
+        || fail "cannot close follow-up hold $id"
+    fi
+    sweep_record hold "$id"
+    release_task_control_lock
+  done <<< "$ids"
+  printf 'holds-sweep apply=%s holds=%s decisions=%s\n' "$SWEEP_APPLY" "$SWEEP_HOLDS" "$SWEEP_DECISIONS"
+}
+
 mirror_logs() {
   local parent rc=0 f
   parent=$(fm_parent_channel_destination "$FM_HOME" "$STATE") || rc=$?
@@ -3246,6 +3411,7 @@ case "${1:-}" in
   verify) shift; command_verify "$@" ;;
   open) shift; command_open "$@" ;;
   answered) shift; command_answered "$@" ;;
+  sweep) shift; command_sweep "$@" ;;
   diverged) shift; command_diverged "$@" ;;
   defaults-due) shift; command_defaults_due "$@" ;;
   call-budget) shift; command_call_budget "$@" ;;
