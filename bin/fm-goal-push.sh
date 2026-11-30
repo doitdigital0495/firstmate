@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Usage: fm-goal-push.sh run [--dry-run] | tick |
-#        eligible <goal>/<item> <task> [--launch <project-dir> <mode> <yolo> <prefix>]
+#        eligible <goal>/<item> <task> [--relaunch | --launch <project-dir> <mode> <yolo> <prefix>]
 # config/goal-push: shadow (default, logs dispatch/mark proposals) or enforce.
 # The watcher calls tick: run every 120s or on a goal/mark, landing, status,
 # or cockpit truth change. tick also wakes on reached, uncovered captain
@@ -17,6 +17,11 @@
 # task through the same broker and admission budget without first clearing the
 # wait. Queued starts retain the wait; a successful start records running.
 # Captain-class items and captain waits are never dispatched from a wait.
+# Only a working worker is someone on an item. A launched task whose worker is
+# blocked, failed, paused, or parked with no keyed needs-decision is relaunched
+# in the same pass through fm-auto-dispatch.sh relaunch (fm-dispatch.sh
+# relaunch, paced), and the item is bound running to that task. A running mark
+# is never re-marked open for a dead worker: the relaunch or start replaces it.
 # FM_GOAL_PUSH_CAPACITY replaces fm-capacity.sh for lab tests only.
 set -u
 export LC_ALL=C
@@ -72,7 +77,8 @@ load_eligible() {
 }
 
 eligible() {
-  local binding=$1 task=$2 launch=${3:-} remaining brief="$FM_GOAL_DATA/$2/brief.md"
+  local binding=$1 task=$2 launch=${3:-} remaining brief="$FM_GOAL_DATA/$2/brief.md" row=''
+  [ "$launch" != --relaunch ] || row=no-row # a launched task's ready row is spent
   if [ "$launch" = --launch ]; then
     remaining=$(headroom) && [ "$remaining" -gt 0 ] || return 1
   fi
@@ -83,7 +89,7 @@ eligible() {
     return 1
   fi
   if fm_goal_is_draft "$brief"; then
-    _fm_goal_draft_check "$ELIGIBLE_INDEX" "$brief" >&2 || return 1
+    _fm_goal_draft_check "$ELIGIBLE_INDEX" "$brief" $row >&2 || return 1
     if [ "$launch" = --launch ]; then
       [ "$4" -ef "$FM_GOAL_DRAFT_CLONE" ] && [ "$5" = "$FM_GOAL_DRAFT_MODE" ] &&
         [ "$6" = "$FM_GOAL_DRAFT_YOLO" ] && [ "$7" = "$FM_GOAL_DRAFT_PREFIX" ] || return 1
@@ -149,7 +155,7 @@ bind_derived_task() {  # <goal> <idx>
   fi
 }
 
-# Both brief and stale-wait wakes target this home's owner. Repeat a stale
+# Brief and dispatch-gap wakes target this home's owner. Repeat an
 # observation at most hourly, even if the watcher has already drained it.
 notice() {
   local key=$1 msg=$2 stamp="$STATE/goal-push-asks/$1" last
@@ -161,49 +167,43 @@ notice() {
   mkdir -p "${stamp%/*}" && fm_wake_append check "goal-push:$key" "check: $msg" && touch "$stamp"
 }
 
+# A running mark whose worker is done and whose PR landed becomes done. A dead,
+# blocked or parked worker is not re-marked: the pass relaunches or restarts it.
 reconcile() {
-  local goal=$1 i=$2 task=${FM_GOAL_ITEMS_TASKS[$2]} state=${FM_GOAL_M_STATES[$2]}
-  local pr line verdict since ref age
-  case "$state" in
-    running)
-      [ ! -L "$STATE/$task.meta" ] || return 1
-      if [ -n "$task" ] && [ -e "$STATE/$task.meta" ]; then
-        [ -f "$STATE/$task.meta" ] || return 1
-        _fm_goal_item_orphaned_running "$i" "$STATE" "$FM_GOAL_DATA" || return 1
-        verdict=${_FM_GOAL_CREW_STATE_VERDICTS["$STATE|$task"]:-unknown}
-        if [ "$verdict" = 'done' ]; then
-          pr=$(landed_pr "$task") || return 1
-          # A mark newer than the landing is the owner's later judgment.
-          _fm_goal_item_landing "$i" "$STATE" || return 1
-          mark "$goal" "$i" 'done' "landed $pr"
-          return
-        fi
-        [ "$verdict" = failed ] || return 1
-      fi
-      mark "$goal" "$i" open 'orphaned: task missing or failed'
-      ;;
-    waiting)
-      since=${FM_GOAL_M_ATS[$i]:-$FM_GOAL_REC_STARTED_EPOCH}
-      ref=${FM_GOAL_M_ON[$i]-}
-      age=$((now - since))
-      case "$ref" in
-        '') [ "$age" -ge 1800 ] || return 1 ;;
-        external:*)
-          [ "$age" -ge 3600 ] || return 1
-          # The dispatch pass owns actionable waits; don't also ask to clear one.
-          startable "$i" && return 1
-          _fm_goal_item_worker "$i" "$STATE" "$FM_GOAL_VIEW_DATA"
-          case "$FM_GOAL_WORKER" in working|parked|blocked|paused) return 1 ;; esac
-          ;;
-        *) return 1 ;; # Explicit wait resolution belongs to the goal grammar.
-      esac
-      still_driven "$goal" || return 1
-      line="$goal/${FM_GOAL_ITEMS_IDS[$i]}"
-      # Hash the binding and occurrence rather than using item names as paths.
-      notice "wait-$(printf '%s\n%s\n' "$line" "$since" | cksum | tr ' ' '-')" "goal wait is stale: $line (${age}s); review or clear the wait"
-      return 1
-      ;;
-    *) return 1 ;;
+  local goal=$1 i=$2 task=${FM_GOAL_ITEMS_TASKS[$2]} pr
+  [ "${FM_GOAL_M_STATES[$i]}" = running ] && [ -n "$task" ] || return 1
+  [ ! -L "$STATE/$task.meta" ] && [ -f "$STATE/$task.meta" ] || return 1
+  _fm_goal_item_worker "$i" "$STATE" "$FM_GOAL_DATA"
+  [ "$FM_GOAL_WORKER" = 'done' ] || return 1
+  pr=$(landed_pr "$task") || return 1
+  # A mark newer than the landing is the owner's later judgment.
+  _fm_goal_item_landing "$i" "$STATE" || return 1
+  mark "$goal" "$i" 'done' "landed $pr"
+}
+
+# The note a relaunched worker starts from: its own last status line, as data.
+relaunch_note() {  # <task> <verdict>
+  local line=''
+  [ ! -L "$STATE/$1.status" ] && [ -f "$STATE/$1.status" ] && line=$(tail -n 1 -- "$STATE/$1.status" 2>/dev/null | tr '\t\r\n' '   ' | cut -c1-400)
+  printf 'Goal pusher relaunch: your previous session was %s, and a goal item waits on this task. Last status: %s. Clear the blocker if it is within your task; otherwise report it as a keyed needs-decision, then continue.' \
+    "$2" "${line:-none}"
+}
+
+# A launched task nobody is working on: relaunch it through the dispatch front
+# door and bind it to its item. Pacing and the final guard live in fm-auto-dispatch.sh.
+relaunch_worker() {  # <goal> <idx> <binding> <task>
+  local goal=$1 i=$2 binding=$3 task=$4 verdict result
+  _fm_goal_item_worker "$i" "$STATE" "$FM_GOAL_DATA"
+  _fm_goal_worker_restartable || return 0
+  verdict=$FM_GOAL_WORKER
+  log "relaunch $binding ($task): worker $verdict"
+  [ "$run_mode" = enforce ] || return 0
+  result=$(FM_GOAL_PUSH_BINDING="$binding" "$AUTO" relaunch --goal-task "$task" --note "$(relaunch_note "$task" "$verdict")") || true
+  [ -z "$result" ] || log "$result"
+  case "$result" in
+    "relaunched $task"*)
+      [ "${FM_GOAL_M_STATES[$i]}" = running ] ||
+        mark "$goal" "$i" running "relaunched $task after its worker was $verdict${FM_GOAL_M_ON[$i]:+ for ${FM_GOAL_M_ON[$i]}}" "$task" || true ;;
   esac
 }
 
@@ -313,7 +313,10 @@ run_pass() {
         [ "$run_mode" = enforce ] || continue
         listed=0 # The broker's earlier snapshot could not see this brief.
       fi
-      [ ! -e "$STATE/$task.meta" ] && [ ! -L "$STATE/$task.meta" ] || continue
+      if [ -e "$STATE/$task.meta" ] || [ -L "$STATE/$task.meta" ]; then
+        relaunch_worker "$goal" "$i" "$binding" "$task"
+        continue
+      fi
       if [ -f "$brief" ] && [ ! -L "$brief" ] && [ ! -L "${brief%/*}" ] && fm_goal_is_draft "$brief"; then
         if ! result=$(_fm_goal_draft_check "$i" "$brief"); then
           log "hold $binding ($task): $result"
@@ -403,7 +406,7 @@ event_key() {
 case "${1:-}" in
   eligible)
     shift
-    [ "$#" -eq 2 ] || { [ "$#" -eq 7 ] && [ "$3" = --launch ]; } || exit 2
+    [ "$#" -eq 2 ] || { [ "$#" -eq 3 ] && [ "$3" = --relaunch ]; } || { [ "$#" -eq 7 ] && [ "$3" = --launch ]; } || exit 2
     eligible "$@"; exit $? ;;
   tick) [ "$#" -eq 1 ] || exit 2 ;;
   run) [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && [ "$2" = --dry-run ]; } || exit 2 ;;

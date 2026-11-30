@@ -73,9 +73,10 @@
 # CLI condition is pr:<url>, item:<id> (or item:<goal>/<id>), captain:<key>,
 # until:<epoch>, or external:<text>. A merged PR, done/dropped item, stamped
 # keyed captain resolution, or elapsed timer projects the wait as open while
-# driven. External waits need owner or worker evidence and are stale after
-# 60 min; unspecified waits are stale after 30 min. The mark remains in the
-# append-only history. See fm-goal-push.sh for dispatch on external waits.
+# driven. An external wait needs owner or worker evidence, and is startable
+# whenever no worker is working on it: the pusher starts or relaunches one (see
+# fm-goal-push.sh). Re-marking a wait whose state, condition and task are
+# unchanged writes nothing. The mark remains in the append-only history.
 # A progress mark carries a state, a stage, or both; the stage folds on
 # its own newest-wins clock, so a stage-only mark never changes the item's
 # state or since. A done mark on a drive item must name the PR it landed
@@ -258,7 +259,7 @@
 # target, stage, stage_at, since, until (each null when absent), after,
 # waiting_on, merge_after, merge_after_pending and stop_on (lists), wait_on
 # (condition or null), and the booleans startable, target_reached, landing_hint,
-# wait_stale, wait_cleared and orphaned_running (a running mark without a live task).
+# wait_cleared and orphaned_running (a running mark with no worker working on it).
 # Items with an inline spec also carry it as the `spec` object.
 # `start` and `edit` require `captain-card <item-id> <one-line JSON>` for each
 # new class=captain item. Use the display fields from fm-captain-hold.sh --help
@@ -1068,7 +1069,7 @@ _fm_goal_items_graph_ok() {
 
 FM_GOAL_M_STATES=() FM_GOAL_M_ATS=() FM_GOAL_M_NOTES=() FM_GOAL_M_TASKS=() FM_GOAL_M_PRS=()
 FM_GOAL_EVIDENCE=() FM_GOAL_EVIDENCE_ATS=()
-FM_GOAL_M_ON=() FM_GOAL_WAIT_CLEARED=() FM_GOAL_WAIT_STALE=()
+FM_GOAL_M_ON=() FM_GOAL_WAIT_CLEARED=()
 FM_GOAL_FOLD_IGNORED=0
 FM_GOAL_PROGRESS_ATS=()
 # Every valid mark on a planned item, in read order, for the since-epoch views
@@ -1085,7 +1086,7 @@ _fm_goal_fold_reset() {
   local i=0
   FM_GOAL_M_STATES=(); FM_GOAL_M_ATS=(); FM_GOAL_M_NOTES=(); FM_GOAL_M_TASKS=(); FM_GOAL_M_PRS=()
   FM_GOAL_EVIDENCE=(); FM_GOAL_EVIDENCE_ATS=()
-  FM_GOAL_M_ON=(); FM_GOAL_WAIT_CLEARED=(); FM_GOAL_WAIT_STALE=()
+  FM_GOAL_M_ON=(); FM_GOAL_WAIT_CLEARED=()
   FM_GOAL_S_STAGES=(); FM_GOAL_S_ATS=()
   while [ "$i" -lt "$FM_GOAL_ITEM_COUNT" ]; do
     FM_GOAL_S_STAGES[${#FM_GOAL_S_STAGES[@]}]=''
@@ -1444,16 +1445,14 @@ _fm_goal_wait_captain_answered() {  # <key> <since> <state> <data> <task> <owner
 # read per distinct URL in this projection. Errors leave the wait in place.
 _fm_goal_project_waits() {  # <state> <data> [owner filter]
   [ "$FM_GOAL_REC_DRIVE" = driven ] || return 0
-  local i on ref idx ready stale now=$_FM_GOAL_FOLD_NOW owner=${3-}
+  local i on ref idx ready now=$_FM_GOAL_FOLD_NOW owner=${3-}
   local count=0
   local -a checked=() merged=()
   for ((i=0; i<FM_GOAL_ITEM_COUNT; i++)); do
     [ -z "$owner" ] || [ "${FM_GOAL_ITEMS_OWNERS[$i]}" = "$owner" ] || continue
     [ "${FM_GOAL_M_STATES[$i]}" = waiting ] || continue
-    on=${FM_GOAL_M_ON[$i]-}; ref=${on#*:}; ready=0; stale=0
+    on=${FM_GOAL_M_ON[$i]-}; ref=${on#*:}; ready=0
     case "$on" in
-      '') [ "$((now - FM_GOAL_M_ATS[i]))" -lt 1800 ] || stale=1 ;;
-      external:*) [ "$((now - FM_GOAL_M_ATS[i]))" -lt 3600 ] || stale=1 ;;
       until:*) [ "$now" -lt "$ref" ] || ready=1 ;;
       item:*/*)
         if [ "${ref%%/*}" != "$FM_GOAL_REC_ID" ]; then
@@ -1483,7 +1482,6 @@ _fm_goal_project_waits() {  # <state> <data> [owner filter]
       FM_GOAL_M_STATES[i]=open
       FM_GOAL_WAIT_CLEARED[i]=1
     fi
-    [ "$stale" -eq 0 ] || FM_GOAL_WAIT_STALE[i]=1
   done
   return 0
 }
@@ -1491,7 +1489,6 @@ _fm_goal_project_waits() {  # <state> <data> [owner filter]
 _fm_goal_wait_label() {  # <idx>
   local on=${FM_GOAL_M_ON[$1]-} label='marked waiting'
   [ -z "$on" ] || label="on $on"
-  [ -z "${FM_GOAL_WAIT_STALE[$1]-}" ] || label="stale wait; $label"
   printf '%s' "$label"
 }
 
@@ -1640,11 +1637,13 @@ _fm_goal_drive_readiness() {  # <registry-data> [owner filter]
 }
 
 # Read-only crew verdict in the owner home, also when the item is waiting.
-# Unknown is not evidence that a live worker is absent.
+# Unknown is not evidence that a live worker is absent. FM_GOAL_WORKER_NAMED is
+# 1 when a parked worker's newest status line is a keyed needs-decision: that
+# blocker is named and answerable, so relaunching the worker would not help.
 _fm_goal_item_worker() {  # <idx> [state-dir] [data-dir], sets FM_GOAL_WORKER
   local idx=$1 state=${2:-$FM_GOAL_STATE} data=${3:-$FM_GOAL_DATA}
   local home config=$FM_GOAL_CONFIG task line key
-  FM_GOAL_WORKER=unknown
+  FM_GOAL_WORKER=unknown FM_GOAL_WORKER_NAMED=''
   task=${FM_GOAL_ITEMS_TASKS[$idx]}
   [ -n "$task" ] || { FM_GOAL_WORKER=none; return; }
   home=$(_fm_goal_item_task_home "$idx" "$data") || return 0
@@ -1668,17 +1667,35 @@ _fm_goal_item_worker() {  # <idx> [state-dir] [data-dir], sets FM_GOAL_WORKER
     _FM_GOAL_CREW_STATE_VERDICTS[$key]=$FM_GOAL_WORKER
   fi
   FM_GOAL_WORKER=${_FM_GOAL_CREW_STATE_VERDICTS[$key]}
+  if [ "$FM_GOAL_WORKER" = parked ] && [ -f "$state/$task.status" ] && [ ! -L "$state/$task.status" ]; then
+    line=$(tail -n 1 -- "$state/$task.status" 2>/dev/null) || line=''
+    [[ "$line" == 'needs-decision '*'[key='?*']'* ]] && FM_GOAL_WORKER_NAMED=1
+  fi
+  return 0
+}
+
+# Only a working worker is someone on the item. A worker that is blocked,
+# failed, paused, or parked with no named blocker is not, and the pusher
+# relaunches it (fm-goal-push.sh). Call after _fm_goal_item_worker.
+_fm_goal_worker_restartable() {
+  case "$FM_GOAL_WORKER" in
+    blocked|failed|paused) return 0 ;;
+    parked) [ -z "${FM_GOAL_WORKER_NAMED-}" ] ;;
+    *) return 1 ;;
+  esac
 }
 
 _fm_goal_item_orphaned_running() {  # <idx> [state-dir] [data-dir]
   [ "${FM_GOAL_M_STATES[$1]}" = running ] || return 1
   _fm_goal_item_worker "$@"
-  case "$FM_GOAL_WORKER" in none|done|failed) return 0 ;; esac
-  return 1
+  case "$FM_GOAL_WORKER" in none|done) return 0 ;; esac
+  _fm_goal_worker_restartable
 }
 
-# Startable: a drive item whose folded state is open, or an orphaned-running
-# item (marked running with no live task behind it, so nobody is on it). Both
+# Startable: a drive item whose folded state is open, an orphaned-running item
+# (marked running with no worker working on it), or, for the pusher, an
+# external wait with no worker working on it: its task was never launched, or
+# its worker is blocked, failed, paused or parked with no named blocker. All
 # stay behind the class, until and after gates: a captain item is never
 # startable, an item past its until never is, and an item with unmet after ids
 # waits.
@@ -1691,7 +1708,11 @@ _fm_goal_item_startable() {  # <idx> [state-dir] [data-dir] [--goal-push]
     running) _fm_goal_item_orphaned_running "$1" "${2-}" "${3-}" || return 1 ;;
     waiting)
       [ "${4-}" = --goal-push ] && [[ "${FM_GOAL_M_ON[$1]-}" == external:* ]] &&
-        fm_task_id_creation_valid "$task" && [ ! -e "$state/$task.meta" ] && [ ! -L "$state/$task.meta" ] || return 1 ;;
+        fm_task_id_creation_valid "$task" || return 1
+      if [ -e "$state/$task.meta" ] || [ -L "$state/$task.meta" ]; then
+        _fm_goal_item_worker "$1" "${2-}" "${3-}"
+        _fm_goal_worker_restartable || return 1
+      fi ;;
     *) return 1 ;;
   esac
   ! _fm_goal_item_expired "$1" || return 1
@@ -2821,6 +2842,16 @@ _fm_goal_mark_push_guard() {  # <goal> <item> <state-dir> <data-dir>
   }
 }
 
+# A waiting mark that restates the item's folded wait (same condition, same or
+# no task) adds nothing and only resets its clock, so it is not written.
+_fm_goal_mark_wait_unchanged() {  # <goal> <item> <task> <on> <state-dir> <data-dir>
+  local idx
+  fm_goal_fold "$1" "$5" "$6" "$(date +%s)"
+  idx=$(_fm_goal_index_of "$2") || return 1
+  [ "${FM_GOAL_M_STATES[$idx]}" = waiting ] && [ "${FM_GOAL_M_ON[$idx]-}" = "$4" ] &&
+    { [ -z "$3" ] || [ "$3" = "${FM_GOAL_ITEMS_TASKS[$idx]}" ]; }
+}
+
 cmd_mark() {
   [ -z "${FM_TASK_ID-}" ] || [ "${FM_GOAL_RECORDING_EVIDENCE-}" = 1 ] || _fm_goal_die 1 'workers may only record evidence'
   local id item state='' task='' stage='' note='' on='' dash_seen=0 flag what confirm_check=0
@@ -2917,6 +2948,11 @@ cmd_mark() {
     else
       _fm_goal_bind_mark_task "$id" "$item" "$state" "${FM_SECONDMATE_PARENT_HOME:-$FM_GOAL_HOME}/state" "${FM_SECONDMATE_PARENT_HOME:-$FM_GOAL_HOME}/data" || exit 1
     fi
+    if [ "$state" = waiting ] && [ -z "$stage" ] && [ "$FM_PARENT_CHANNEL_ROUTE" = local ] &&
+       _fm_goal_mark_wait_unchanged "$id" "$item" "$task" "$on" "$FM_SECONDMATE_PARENT_HOME/state" "$FM_SECONDMATE_PARENT_HOME/data"; then
+      printf 'unchanged %s/%s waiting; nothing recorded\n' "$id" "$item"
+      return 0
+    fi
     line=$(_fm_goal_mark_line "$id" "$item" "$state" "$task" "$note" "$stage" "$on") || exit 2
     fm_parent_channel_report "$FM_GOAL_HOME" "$FM_GOAL_STATE" "$line" || {
       fm_goal_log "could not publish the mark on the parent channel"
@@ -2947,6 +2983,11 @@ cmd_mark() {
     _fm_goal_check_evidence_link "$id" "$FM_GOAL_STATE" "$FM_GOAL_DATA" "$item" || { fm_goal_lock_release; return 1; }
   else
     _fm_goal_bind_mark_task "$id" "$item" "$state" || { fm_goal_lock_release; return 1; }
+  fi
+  if [ "$state" = waiting ] && [ -z "$stage" ] && _fm_goal_mark_wait_unchanged "$id" "$item" "$task" "$on" "$FM_GOAL_STATE" "$FM_GOAL_DATA"; then
+    fm_goal_lock_release
+    printf 'unchanged %s/%s waiting; nothing recorded\n' "$id" "$item"
+    return 0
   fi
   line=$(_fm_goal_mark_line "$id" "$item" "$state" "$task" "$note" "$stage" "$on") || { fm_goal_lock_release; return 2; }
   stamped=$(status_stamp_line "$line")
@@ -3348,7 +3389,7 @@ _fm_goal_export_one() {  # <id> <selector> <with-drive-ready 0|1>
       --arg pr "${FM_GOAL_ITEMS_PRS[$i]}" \
       --arg after "${FM_GOAL_ITEMS_AFTERS[$i]}" --arg waiting "$FM_GOAL_WAITING" \
       --arg merge_after "${FM_GOAL_ITEMS_MERGE_AFTERS[$i]}" --arg pending "$(_fm_goal_merge_pending "$i")" \
-      --arg wait_on "${FM_GOAL_M_ON[$i]-}" --arg stale "${FM_GOAL_WAIT_STALE[$i]-}" \
+      --arg wait_on "${FM_GOAL_M_ON[$i]-}" \
       --arg cleared "${FM_GOAL_WAIT_CLEARED[$i]-}" \
       --arg until "${FM_GOAL_ITEMS_UNTILS[$i]}" --arg stopon "$stopon" \
       --arg title "${FM_GOAL_ITEMS_TITLES[$i]}" --argjson card "${FM_GOAL_ITEMS_CARDS[$i]:-null}" \
@@ -3365,7 +3406,7 @@ _fm_goal_export_one() {  # <id> <selector> <with-drive-ready 0|1>
        after: ($after | csv), waiting_on: ($waiting | csv),
        merge_after: ($merge_after | csv), merge_after_pending: ($pending | csv),
        wait_on: (if $wait_on == "" then null else $wait_on end),
-       wait_stale: ($stale == "1"), wait_cleared: ($cleared == "1"),
+       wait_cleared: ($cleared == "1"),
        until: ($until | epoch), stop_on: ($stopon | csv),
        startable: $startable, orphaned_running: $orphan, target_reached: $reached, landing_hint: $landing}
        + (if $card == null then {} else {captain_card: $card} end)

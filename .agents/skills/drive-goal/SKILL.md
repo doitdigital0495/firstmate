@@ -38,7 +38,7 @@ The edit keeps marks, and removing a marked item shows as unplanned drift in `sh
 ## Driving it
 
 Attended or away, use the drain's live GOAL and PACE sections, not a stale instruction; drive OFF is not a mandate to start work.
-The owner home's pusher starts linked work and records landings within headroom; main handles what it cannot.
+The owner home's pusher starts linked work, relaunches a worker that is blocked, failed or parked with no named blocker, and records landings within headroom; main handles what it cannot.
 When startable or `merge-after` work has been idle for 10 minutes with headroom, act in the same turn: batch missing briefs for main-owned items, steer the owning secondmate with exact item ids, or follow the recovery protocol if the mate is stuck.
 If a `running` mark is orphaned, check the owner and re-mark it honestly rather than leaving it standing.
 On a pace wake, do not leave idle work with headroom unattended, and queue captain-only cards for the morning without holding up independent items.

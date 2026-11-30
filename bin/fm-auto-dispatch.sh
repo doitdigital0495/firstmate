@@ -18,6 +18,11 @@
 #   fm-auto-dispatch.sh run     dispatch up to FM_AUTODISPATCH_MAX_STARTS rows now
 #   fm-auto-dispatch.sh run --goal-task <id>
 #                               pusher-only: check FM_GOAL_PUSH_BINDING and dispatch one row
+#   fm-auto-dispatch.sh relaunch --goal-task <id> --note <text>
+#                               pusher-only: check FM_GOAL_PUSH_BINDING and relaunch the
+#                               worker of an already launched task nobody is working on,
+#                               through fm-dispatch.sh relaunch, at most once per
+#                               FM_AUTODISPATCH_RETRY_SECS
 #   fm-auto-dispatch.sh arm     write state/auto-dispatch.check.sh and bind it
 #                               with bin/fm-check-register.sh (bootstrap arms it
 #                               every start while config/auto-dispatch exists)
@@ -363,6 +368,44 @@ dispatch_one() {  # <id> <project-dir> <flag>...
   return 0
 }
 
+# The relaunch half of goal dispatch: a launched task keeps its meta, brief and
+# worktree, so it needs no ready row and is never a new start. The pusher's
+# eligible --relaunch is the final guard; the attempt stamp paces it.
+cmd_relaunch() {  # --goal-task <id> --note <text>
+  local id attempted age out rc=0
+  [ "$#" -eq 4 ] && [ "$1" = --goal-task ] && [ "$3" = --note ] && [ -n "${FM_GOAL_PUSH_BINDING:-}" ] ||
+    die 'expected relaunch --goal-task <id> --note <text> from the goal pusher'
+  id=$2
+  fm_task_id_creation_valid "$id" || die 'invalid goal task id'
+  # shellcheck source=bin/fm-wake-lib.sh
+  . "$SCRIPT_DIR/fm-wake-lib.sh"
+  [ -e "$STATE/$id.meta" ] || { printf 'skip %s: no task record to relaunch\n' "$id"; return 0; }
+  if [ -f "$ATTEMPT/$id" ]; then
+    attempted=$(head -n 1 "$ATTEMPT/$id" 2>/dev/null)
+    is_uint "$attempted" || attempted=0
+    age=$(( $(date +%s) - attempted ))
+    [ "$age" -ge 0 ] || age=0
+    [ "$age" -ge "$RETRY_SECS" ] || { printf 'skip %s: last relaunch %ss ago, next in %ss\n' "$id" "$age" "$(( RETRY_SECS - age ))"; return 0; }
+  fi
+  if ! "$SCRIPT_DIR/fm-goal-push.sh" eligible "$FM_GOAL_PUSH_BINDING" "$id" --relaunch; then
+    printf 'skip %s: goal no longer eligible\n' "$id"
+    return 0
+  fi
+  mkdir -p "$ATTEMPT" 2>/dev/null || die 'cannot create the auto-dispatch state directories'
+  date +%s > "$ATTEMPT/$id" 2>/dev/null || true
+  out=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_DATA_OVERRIDE="$DATA" FM_CONFIG_OVERRIDE="$CONFIG" \
+    FM_PROJECTS_OVERRIDE="$PROJECTS" "$DISPATCH" relaunch "$id" --note "$4" < /dev/null 2>&1) || rc=$?
+  case "$rc" in
+    0) printf 'relaunched %s\n' "$id" ;;
+    75) rm -f -- "$ATTEMPT/$id"; printf 'held %s: spawn admission held the relaunch\n' "$id" ;;
+    *)
+      out="relaunch exit $rc: $(one_line "$(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | tail -n 1)")"
+      announce "auto-dispatch-relaunch-failed:$id" "auto-dispatch: goal relaunch of $id failed: $out; retried after ${RETRY_SECS}s"
+      printf 'wait %s: %s\n' "$id" "$(one_line "$out")"
+      ;;
+  esac
+}
+
 cmd_run() {
   local mode started=0 id v links only='' scope=unscoped
   if [ "$#" -eq 2 ] && [ "$1" = --goal-task ] && [ -n "${FM_GOAL_PUSH_BINDING:-}" ]; then
@@ -444,6 +487,7 @@ case "${1:-}" in
   draft-row) shift; cmd_draft_row "$@" ;;
   check) cmd_check ;;
   run) shift; cmd_run "$@" ;;
+  relaunch) shift; cmd_relaunch "$@" ;;
   arm) cmd_arm ;;
   drop) shift; cmd_drop "$@" ;;
   -h|--help) usage ;;

@@ -989,7 +989,7 @@ test_wait_conditions() {
   out=$(WAIT_FIXTURE="$H" PATH="$H/bin:$PATH" goal export I1)
   assert_equals 'blocker,timer' "$(jq -r '[.goals[0].items[] | select(.startable) | .id] | join(",")' <<< "$out")" 'elapsed timer clears, old answer and open dependencies do not'
   assert_equals "$external" "$(jq -r '.goals[0].items[] | select(.id == "external") | .wait_on' <<< "$out")" 'external text round-trips literally'
-  assert_equals 'old' "$(jq -r '.goals[0].items[] | select(.wait_stale) | .id' <<< "$out")" 'old untyped mark is stale; new external wait is not'
+  assert_equals 'null' "$(jq -c '.goals[0].items[0].wait_stale' <<< "$out")" 'no wait is ever stale by age'
   goal mark I1 blocker dropped -- skipped >/dev/null
   goal mark I2 blocker 'done' -- "$url" >/dev/null
   printf 'resolved [key=review] [at=%s]: new answer\n' "$(date +%s)" >> "$H/state/main.status"
@@ -1004,7 +1004,8 @@ test_wait_conditions() {
   out=$(WAIT_FIXTURE="$H" PATH="$H/bin:$PATH" goal export I1)
   assert_equals 'item,cross,pr,captain,timer' "$(jq -r '[.goals[0].items[] | select(.startable and .wait_cleared) | .id] | join(",")' <<< "$out")" 'observed item, forge, captain and timer evidence make waits startable'
   out=$(WAIT_FIXTURE="$H" PATH="$H/bin:$PATH" goal show I1)
-  assert_contains "$out" 'wait: stale wait; marked waiting' 'show flags an old untyped wait'
+  assert_contains "$out" 'wait: marked waiting' 'show does not flag an old untyped wait as stale'
+  assert_not_contains "$out" 'stale wait' 'show has no stale wait state'
   assert_contains "$out" 'wait cleared: captain:review' 'show identifies a cleared condition'
   assert_equals "$before" "$(cksum "$H/state/goals/I1.marks")" 'projection preserves the append-only mark history'
   goal mark I1 external open -- 'provider confirmed' >/dev/null
@@ -1012,7 +1013,66 @@ test_wait_conditions() {
   pass 'structured waits resolve from evidence, external waits remain manual, and OFF suppresses resolution'
 }
 
+test_restartable_waits() {
+  fixture
+  local out now id
+  now=$(date +%s)
+  printf '%s\n' \
+    'item [id=blocked] [owner=main] [task=r-blocked]: external wait, worker blocked' \
+    'item [id=failed] [owner=main] [task=r-failed]: external wait, worker failed' \
+    'item [id=paused] [owner=main] [task=r-paused]: external wait, worker paused' \
+    'item [id=parked] [owner=main] [task=r-parked]: external wait, worker parked on nothing' \
+    'item [id=named] [owner=main] [task=r-named]: external wait, worker parked on a keyed question' \
+    'item [id=working] [owner=main] [task=r-working]: external wait, worker working' \
+    'item [id=unknown] [owner=main] [task=r-unknown]: external wait, worker unreadable' \
+    'item [id=never] [owner=main] [task=r-never]: external wait, task never launched' \
+    'item [id=running] [owner=main] [task=r-running]: running, worker blocked' \
+    'item [id=typed] [owner=main] [task=r-typed]: captain wait, worker blocked' > "$ITEMS"
+  start >/dev/null
+  crew_state_stub r-blocked=blocked r-failed=failed r-paused=paused r-parked=parked r-named=parked \
+    r-working=working r-running=blocked r-typed=blocked
+  export FM_CREW_STATE_BIN="$STUB"
+  for id in blocked failed paused parked named working unknown running typed; do
+    printf 'kind=ship\n' > "$H/state/r-$id.meta"
+  done
+  printf 'working [at=1]: pipeline gate\n' > "$H/state/r-parked.status"
+  printf 'needs-decision [key=which-account] [at=1]: which account?\n' > "$H/state/r-named.status"
+  for id in blocked failed paused parked named working unknown never; do
+    goal mark I1 "$id" waiting --on external:provider -- 'provider pending' >/dev/null
+  done
+  goal mark I1 typed waiting --on captain:answer -- 'asked' >/dev/null
+  goal mark I1 running running --task r-running -- 'started' >/dev/null
+  out=$(goal launch-links --goal-push)
+  for id in blocked failed paused parked never; do
+    assert_contains "$out" "r-$id"$'\tstartable' "an external wait whose worker is $id (or never launched) is startable"
+  done
+  for id in named working unknown typed; do
+    assert_not_contains "$out" "r-$id"$'\tstartable' "a $id worker is someone on the item: not startable"
+  done
+  assert_contains "$out" $'r-running\tstartable' 'a running item whose worker is blocked is orphaned and startable'
+  assert_not_contains "$(goal launch-links)" $'r-blocked\tstartable' 'the unscoped view never starts an external wait'
+  pass 'only a working worker, or a named blocker, keeps an external wait from being startable'
+}
+
+test_rewait_unchanged() {
+  fixture
+  local before
+  printf '%s\n' 'item [id=a] [owner=main]: check provider' > "$ITEMS"
+  start >/dev/null
+  goal mark I1 a waiting --on external:provider -- 'asked the provider' >/dev/null
+  before=$(cksum "$H/state/goals/I1.marks")
+  assert_contains "$(goal mark I1 a waiting --on external:provider -- 'reviewed unchanged')" 'unchanged I1/a waiting' 'a restated wait is reported as unchanged'
+  goal mark I1 a waiting --on external:provider -- 'reviewed unchanged again' >/dev/null
+  assert_equals "$before" "$(cksum "$H/state/goals/I1.marks")" 'a restated wait writes no mark'
+  goal mark I1 a waiting --on external:other -- 'a different condition' >/dev/null
+  assert_equals 2 "$(grep -c 'item=a' "$H/state/goals/I1.marks")" 'a changed condition is recorded'
+  goal mark I1 a open -- 'cleared' >/dev/null
+  goal mark I1 a waiting --on external:other -- 'waiting again' >/dev/null
+  assert_equals 4 "$(grep -c 'item=a' "$H/state/goals/I1.marks")" 'waiting again after another state is recorded'
+  pass 're-marking a wait with nothing changed writes nothing'
+}
+
 fm_test_run test_drive_readiness test_merge_after test_wait_conditions test_worker_evidence test_done_identity test_start test_validation test_marks test_local_mate test_remote_mate \
   test_projection test_main_landing test_symlinks test_edit test_specs test_invalid_specs test_brief test_large_brief test_close test_authority test_window test_quiet_status \
   test_v2_schema test_stage_marks test_ladder_targets test_probe test_probe_bounds test_probe_authority \
-  test_probe_pr_merged test_limits test_orphaned_running test_target_close_and_brief test_report_only_check test_export test_driven
+  test_probe_pr_merged test_limits test_orphaned_running test_restartable_waits test_rewait_unchanged test_target_close_and_brief test_report_only_check test_export test_driven
