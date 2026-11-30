@@ -6008,6 +6008,38 @@ CASES
   ) || exit 1
 }
 
+test_correct_card_replaces_the_active_context_in_place() {
+  (
+    local home out show
+    home=$(make_home correct-card)
+    default_context "$home" '.'
+    hold_default "$home" sample-fix || fail "plain hold refused"
+    default_context "$home" '. + {question:"Do you want the corrected wording?", recommendation:"wait"}'
+    out=$(FM_CAPTAIN_HOLD_NOW=2026-07-20T13:00:00Z run_captain "$home" correct-card sample-fix --context-file "$home/context.json") \
+      || fail "correct-card failed"
+    [ "$out" = 'corrected: sample-fix' ] || fail "correct-card output: $out"
+    show=$(tasks_in "$home" show sample-fix --full)
+    assert_contains "$show" 'Do you want the corrected wording?' "the corrected question is not on the record"
+    [ "$(grep -c '^ *Captain question context:' "$home/data/backlog.md")" = 1 ] || fail "more than one active context after the correction"
+    [ "$(grep -c 'Previous captain question context:' "$home/data/backlog.md")" = 1 ] || fail "the replaced context was not kept as history"
+    assert_contains "$(run_captain "$home" contexts <<<"{\"records\":[]}")" '"records"' "contexts codec broke"
+    [ "$(run_captain "$home" open sample-fix --identity)" = '2026-07-20T12:00:00Z#0' ] || fail "the correction changed the hold lifecycle"
+    out=$(run_captain "$home" correct-card sample-fix --context-file "$home/context.json") || fail "repeating the correction failed"
+    assert_contains "$out" 'unchanged' "repeating the correction was not a no-op"
+    # Refusals: invalid context, a call that is not held, a closed call. None change the record.
+    cp "$home/data/backlog.md" "$home/before"
+    printf '{"schema":"fm-captain-question.v1","close":"done","about":"Only this."}\n' > "$home/bad.json"
+    if run_captain "$home" correct-card sample-fix --context-file "$home/bad.json" >/dev/null 2>&1; then fail "an incomplete correction was accepted"; fi
+    if run_captain "$home" correct-card sample-nothing --context-file "$home/context.json" >/dev/null 2>&1; then fail "a missing call was corrected"; fi
+    cmp "$home/before" "$home/data/backlog.md" || fail "a refused correction changed the backlog"
+    printf 'Take the corrected wording.\n' > "$home/decision"
+    run_captain "$home" answer sample-fix --decision-file "$home/decision" \
+      --expected-lifecycle "$(run_captain "$home" open sample-fix --identity)" >/dev/null || fail "the corrected call could not be answered"
+    if run_captain "$home" correct-card sample-fix --context-file "$home/context.json" >/dev/null 2>&1; then fail "a closed call was corrected"; fi
+    pass "correct-card replaces an open call's context in place, keeps the old one as history, and refuses invalid, missing or closed calls"
+  ) || exit 1
+}
+
 test_stop_clock_ends_the_default_for_this_lifecycle() {
   (
     local home out show
@@ -6107,6 +6139,7 @@ test_deadline_default_respects_deferral_release_and_stored_rules
 test_hour_default_comes_due_on_the_minute_and_is_labelled
 test_hour_default_refusals_and_effect_check
 test_stop_clock_ends_the_default_for_this_lifecycle
+test_correct_card_replaces_the_active_context_in_place
 test_active_call_may_gain_but_not_change_a_deadline_default
 test_structured_context_keeps_origin_and_encoded_reason
 test_reholding_expired_context_preserves_history_not_authority

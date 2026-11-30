@@ -85,15 +85,21 @@ test_captain_cockpit_round_trip() {
   lab_env "$dir" "$sync" --goal-home "$dir" >/dev/null || fail 'cockpit sync failed'
   printf '%s\n' '<section id="captain-door"></section><h2 id="doelen">Doelen</h2>' > "$dir/page.html"
   python3 -I "$drive" --truth "$dir/state/cockpit-truth.json" --page "$dir/page.html" || fail 'cockpit render failed'
-  lab_env "$dir" "$sync" --out "$dir/state/cockpit-truth.json" --verify-page "$dir/page.html" || fail 'captain steps not rendered'
+  grep -Fq 'data-cockpit-captain="I1/sign"' "$dir/page.html" || fail 'captain step not rendered'
+  if grep -Fq 'data-cockpit-captain="I1/build"' "$dir/page.html"; then fail 'a captain wait on a non-captain item was rendered'; fi
+  if lab_env "$dir" "$sync" --out "$dir/state/cockpit-truth.json" --verify-page "$dir/page.html" > "$out" 2>&1; then
+    fail 'verify passed a captain wait on a non-captain item'
+  fi
+  grep -Fq 'DEFECT 1. captain-wait-not-captain-class x1' "$out" || fail "class defect not reported by verify: $(cat "$out")"
   lab_env "$dir" "$sync" --goal-home "$dir" --captain-waiting > "$out" || fail 'captain cockpit audit failed'
   grep -Fx $'on-cockpit\tgoal\tI1/sign' "$out" || fail 'captain class item not detected as present'
-  grep -Fx $'on-cockpit\tgoal\tI1/build' "$out" || fail 'typed captain wait not detected as present'
+  grep -Fx $'MISSING\tgoal\tI1/build' "$out" || fail 'a wait on a non-captain item was counted as on the cockpit'
   grep -Fx $'MISSING\tgoal-class\tI1/build' "$out" || fail 'coverage hid the class defect'
   if grep -Fq 'I2/sign' "$out"; then fail 'done captain item was audited'; fi
   lab_env "$dir" "$DRAIN" > "$out" 2>&1 || fail 'post-sync drain failed'
-  grep -F 'PACE I1:' "$out" | grep -Fq 'captain_missing 0' || fail 'present items still counted'
-  if grep -Fq 'captain items NOT on cockpit' "$out"; then fail 'post-sync drain listed missing items'; fi
+  grep -F 'PACE I1:' "$out" | grep -Fq 'captain_missing 1' || fail 'only the class-defective wait should stay missing'
+  grep -Fq 'captain items NOT on cockpit: I1/build' "$out" || fail 'post-sync drain did not list the class-defective wait'
+  if grep -Fq 'I1/sign' "$out"; then fail 'post-sync drain listed an item that is on the cockpit'; fi
   pass 'captain cockpit: drain finds missing items; sync and render cover captain steps and typed waits, never done items'
 }
 

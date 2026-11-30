@@ -27,6 +27,7 @@
 #   fm-captain-hold.sh answer <task-id> --deadline-default
 #   fm-captain-hold.sh defaults-due
 #   fm-captain-hold.sh stop-clock <task-id> --source <provenance>
+#   fm-captain-hold.sh correct-card <task-id> --context-file <path>
 #   fm-captain-hold.sh contexts   (pure canonical-backlog JSON codec on stdin)
 #   fm-captain-hold.sh answers [<legacy-origin> | --any-origin] --source <provenance> [--prepare]   (keyed answers on stdin)
 #     --prepare emits only validated rows without closing; --check-only validates
@@ -132,6 +133,12 @@
 # ordered list, each with an HTTP(S) URL or named click path such as
 # `Demo > Organisation`) and `expected` (the result you should see).
 # An action cannot carry a recommendation or deadline default.
+# `correct-card` is the one way to fix a card's text at the source. It replaces
+# the active context of an open captain call with the new, fully validated
+# context, in the same lifecycle (same hold stamp, lapse and category), and
+# keeps the replaced line at the end of the body as `Previous captain question context:`
+# history. The next cockpit refresh renders the corrected card; no answer,
+# release or re-hold is needed, and a closed call is refused.
 # `answered` checks the completed call's latest resolution without
 # printing the answer. It does not judge whether the reported result passed.
 # DEADLINE DEFAULT: a context may also carry scope (a nonempty unique list from
@@ -3077,6 +3084,64 @@ command_stop_clock() {
   printf 'stopped: %s\n' "$id"
 }
 
+command_correct_card() {  # <task-id> --context-file <path>
+  local id=${1:-} context_file='' body read lifecycle stamp second rest old new tmp
+  [ "$#" -ge 1 ] || { usage >&2; exit 2; }
+  shift
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --context-file) [ "$#" -ge 2 ] && [ -n "$2" ] || fail "--context-file requires a path"; shift; context_file=$1 ;;
+      *) usage >&2; exit 2 ;;
+    esac
+    shift
+  done
+  validate_slug task-id "$id"
+  [ -n "$context_file" ] || fail "--context-file is required: the complete corrected card context"
+  load_question_context "$context_file"
+  acquire_task_control_lock "$id"
+  require_tasks_axi
+  command_open "$id" || fail "task $id is not an open captain call; only an open call has a card to correct"
+  task_show "$id" || fail "captain-held task $id is absent from this home's configured backlog (data directory $DATA)"
+  body=$(decode_shown_value "$(show_field "$TASK_SHOW_OUTPUT" body)") \
+    || fail "could not decode the existing body for $id"
+  read=$(context_for_body "$body") || fail "cannot read the question context of $id"
+  lifecycle=$(printf '%s' "$read" | jq -r '.lifecycle // empty')
+  [ -n "$lifecycle" ] || fail "task $id carries no readable hold stamp; owner review required"
+  new=$(printf '%s' "$QUESTION_CONTEXT" | jq -cS --arg lifecycle "$lifecycle" '. + {lifecycle:$lifecycle}') \
+    || fail "cannot bind the corrected context to the hold lifecycle"
+  printf '%s' "$new" | jq -e -L "$SCRIPT_DIR" 'include "fm-captain-question-context"; fm_question_valid(true)' >/dev/null \
+    || fail "question context requires a valid hold lifecycle"
+  stamp=${body%%$'\n'*}
+  rest=${body#*$'\n'}
+  case "$stamp" in 'Captain hold set: '*) : ;; *) fail "task $id does not start with its hold stamp; owner review required" ;; esac
+  case "$body" in *$'\n'*) : ;; *) rest='' ;; esac
+  second=${rest%%$'\n'*}
+  case "$second" in
+    'Captain question context: '*)
+      old=$second
+      case "$rest" in *$'\n'*) rest=${rest#*$'\n'} ;; *) rest='' ;; esac
+      [ "${old#Captain question context: }" != "$new" ] || { printf 'corrected: %s (unchanged)\n' "$id"; return 0; }
+      # History goes last, so the header lines the cockpit reads keep their place.
+      rest=$(printf '%s\n\nPrevious captain question context: %s' "$rest" "${old#Captain question context: }")
+      ;;
+    *)
+      [ "$(printf '%s' "$read" | jq -r .status)" = legacy ] \
+        || fail "task $id does not carry its active context where the owner wrote it; owner review required"
+      ;;
+  esac
+  tmp=$(umask 077; mktemp "${TMPDIR:-/tmp}/fm-captain-hold-correct.XXXXXX") || fail "cannot stage the corrected card"
+  if ! printf '%s\nCaptain question context: %s\n%s\n' "$stamp" "$new" "$rest" > "$tmp" \
+    || ! tasks_axi update "$id" --body-file "$tmp" --archive-body >/dev/null; then
+    rm -f -- "$tmp"
+    fail "could not record the corrected card on $id"
+  fi
+  rm -f -- "$tmp"
+  task_show "$id" || fail "task $id disappeared while correcting its card"
+  [ "$(context_for_body "$(decode_shown_value "$(show_field "$TASK_SHOW_OUTPUT" body)")" | jq -r .status)" = ready ] \
+    || fail "task $id did not retain a readable corrected card; owner review required"
+  printf 'corrected: %s\n' "$id"
+}
+
 # Still an open captain call? Exit 0 yes, 1 no, 2 cannot tell (see the header).
 # A row this home does not carry is 3 when the caller requests the distinction,
 # and so is a home with no backlog file at all, because a backlog that does not
@@ -3185,6 +3250,7 @@ case "${1:-}" in
   defaults-due) shift; command_defaults_due "$@" ;;
   call-budget) shift; command_call_budget "$@" ;;
   stop-clock) shift; command_stop_clock "$@" ;;
+  correct-card) shift; command_correct_card "$@" ;;
   reconcile) shift; command_reconcile "$@" ;;
   -h|--help) usage ;;
   *) usage >&2; exit 2 ;;

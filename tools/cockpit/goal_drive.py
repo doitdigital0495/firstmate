@@ -405,7 +405,6 @@ CAPTAIN_STYLE = '''<style>
 .fm-captain a { color:#9dd5ff; text-decoration:underline; }
 .fm-captain :is(ul,ol) { padding-inline-start:1.35rem; }
 .fm-captain li + li { margin-top:.45rem; }
-.fm-captain .fm-captain-missing { color:#ffc391; }
 .fm-captain button,.fm-captain textarea { max-width:100%; }
 </style>'''
 
@@ -420,31 +419,14 @@ LABELS_EN = {
     'vraag': 'Question', 'taak': 'Task', 'purpose': 'Purpose', 'goal': 'Goal', 'no_goal': 'No goal',
     'steps': 'Steps', 'result': 'Expected result', 'options': 'Options', 'recommended': 'Recommended',
     'must': 'Must', 'can': 'Can', 'later': 'Later', 'none': 'No open questions or tasks',
-    'heading': '1. Your decisions', 'missing': 'MISSING',
-    'Title': 'Title', 'Purpose': 'Purpose', 'Steps': 'Steps', 'URL or click path': 'URL or click path',
-    'Expected result': 'Expected result', 'Options': 'Options', 'Effect per option': 'Effect per option',
-    'Recommendation': 'Recommendation',
+    'heading': '1. Your decisions',
 }
 LABELS_NL = {
     'vraag': 'Vraag', 'taak': 'Taak', 'purpose': 'Waarvoor', 'goal': 'Doel', 'no_goal': 'Geen doel',
     'steps': 'Stappen', 'result': 'Verwacht resultaat', 'options': 'Opties', 'recommended': 'Aanbevolen',
     'must': 'Moet', 'can': 'Kan', 'later': 'Later', 'none': 'Geen open vragen of taken.',
-    'heading': '1. Vragen en taken voor jou', 'missing': 'ONTBREEKT',
-    'Title': 'Titel', 'Purpose': 'Waarvoor', 'Steps': 'Stappen', 'URL or click path': 'URL of klikpad',
-    'Expected result': 'Verwacht resultaat', 'Options': 'Opties', 'Effect per option': 'Gevolg per optie',
-    'Recommendation': 'Aanbeveling',
+    'heading': '1. Vragen en taken voor jou',
 }
-LEGACY_FIELDS = {LABELS_NL[en]: en for en in ('Title', 'Purpose', 'Steps', 'URL or click path', 'Expected result',
-                                              'Options', 'Effect per option', 'Recommendation')}
-
-
-def missing_names(names):
-    """Field names of a truth written before the label change are read as their English names."""
-    return {LEGACY_FIELDS.get(name, name) for name in names}
-
-
-def missing_marker(name, labels=LABELS_EN):
-    return f'<span class="fm-captain-missing">{labels["missing"]}: {html.escape(labels[name])}</span>'
 
 
 def captain_step(text):
@@ -512,23 +494,19 @@ def answer_form(form, row):
 def captain_card(row, form=None, labels=LABELS_EN):
     key = html.escape(row['key'], quote=True)
     kind = row['type']
-    missing = missing_names(row['missing'])
-    context = ' '.join(filter(None, (html.escape(row['about']), missing_marker('Purpose', labels) if 'Purpose' in missing else '')))
     opening, radios, controls = answer_form(form, row) if form is not None else ('', {}, '')
     goal = ', '.join(f'<a href="#doel-{html.escape(gid, quote=True)}">{html.escape(title)}</a>'
                      for gid, title in row['goal_links'].items()) or labels['no_goal']
     body = (f'<p data-captain-field="type">{labels["taak" if kind == "taak" else "vraag"]}</p>'
-            f'<h3 data-captain-field="title">{html.escape(row["title"]) or missing_marker("Title", labels)}</h3>'
-            f'<p data-captain-field="context"><b>{labels["purpose"]}</b> {context}</p>')
+            f'<h3 data-captain-field="title">{html.escape(row["title"])}</h3>'
+            f'<p data-captain-field="context"><b>{labels["purpose"]}</b> {html.escape(row["about"])}</p>')
     if row['question']:
         body += f'<p data-captain-field="question">{html.escape(row["question"])}</p>'
     body += f'<p data-captain-field="goal"><b>{labels["goal"]}</b> {goal}</p>'
     if kind == 'taak':
         items = ''.join(f'<li>{captain_step(text)}</li>' for texts in row['steps'].values() for text in texts)
-        notices = ' '.join(missing_marker(f, labels) for f in ('Steps', 'URL or click path') if f in missing)
-        body += f'<div data-captain-field="steps"><b>{labels["steps"]}</b>{"<ol>" + items + "</ol>" if items else ""}{notices}</div>'
-        body += (f'<p data-captain-field="result"><b>{labels["result"]}</b> '
-                 + (html.escape(row['expected']) or missing_marker('Expected result', labels)) + '</p>')
+        body += f'<div data-captain-field="steps"><b>{labels["steps"]}</b><ol>{items}</ol></div>'
+        body += f'<p data-captain-field="result"><b>{labels["result"]}</b> {html.escape(row["expected"])}</p>'
     if row.get('group') == 'other_projects':
         body += '<p class="fm-captain-group">Overige projecten</p>'
     body += opening
@@ -536,13 +514,10 @@ def captain_card(row, form=None, labels=LABELS_EN):
         items = ''
         for option in row['options']:
             rec = f' <strong data-captain-field="recommendation">{labels["recommended"]}</strong>' if option['value'] == row['recommendation'] else ''
-            text = f'<b>{html.escape(option["label"])}</b> · {html.escape(option["detail"]) or missing_marker("Effect per option", labels)}{rec}'
+            text = f'<b>{html.escape(option["label"])}</b> · {html.escape(option["detail"])}{rec}'
             radio = radios.get(option['value'])
             items += '<li>' + (f'<label>{radio} {text}</label>' if radio else text) + '</li>'
-        notices = missing_marker('Options', labels) if 'Options' in missing else ''
-        if 'Recommendation' in missing:
-            notices += f'<p data-captain-field="recommendation">{missing_marker("Recommendation", labels)}</p>'
-        body += f'<div data-captain-field="options"><b>{labels["options"]}</b>{"<ul>" + items + "</ul>" if items else ""}{notices}</div>'
+        body += f'<div data-captain-field="options"><b>{labels["options"]}</b><ul>{items}</ul></div>'
     if form is not None:
         body += controls + '</form>'
     return f'<article data-cockpit-captain="{key}" data-captain-type="{kind}">{body}</article>'
