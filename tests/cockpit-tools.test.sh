@@ -1505,6 +1505,23 @@ if in_sync_home bash "$ROOT/bin/fm-captain-hold.sh" correct-card vague-step --co
 fi
 grep -Fq 'Step 1 lacks (b) account to sign in as' "$TMP_ROOT/part.out" || fail "the half-fixed step named the wrong part: $(<"$TMP_ROOT/part.out")"
 if grep -Fq '(a)' "$TMP_ROOT/part.out"; then fail 'the half-fixed step named a part it already has'; fi
+# A step that writes the account as an e-mail address is refused naming the step (the page would mask it as
+# "[e-mail]"); the same step naming the account by role is accepted.
+step_ctx "${good_step/signed in as the Demo admin/signed in as demo-admin@example.com}" "$TMP_ROOT/email-step.json"
+if in_sync_home bash "$ROOT/bin/fm-captain-hold.sh" correct-card vague-step --context-file "$TMP_ROOT/email-step.json" > "$TMP_ROOT/email.out" 2>&1; then
+  fail 'correct-card accepted a step with an e-mail address'
+fi
+grep -Fq 'Step 1 contains an e-mail address' "$TMP_ROOT/email.out" || fail "the e-mail step was not refused by step: $(<"$TMP_ROOT/email.out")"
+grep -Fq 'by role or login name (for example "your Geris admin login")' "$TMP_ROOT/email.out" || fail "the refusal did not say how to write the account: $(<"$TMP_ROOT/email.out")"
+if python3 -I "$ROOT/tools/cockpit/cockpit-sync.py" --check-card < "$TMP_ROOT/exact-step.json" > "$TMP_ROOT/email-ok.out" 2>&1; then :; else
+  fail "a step naming the account by role was refused: $(<"$TMP_ROOT/email-ok.out")"
+fi
+jq '.expected = "Signed in as demo-admin@example.com the page shows \"Betaling opgeslagen\"."' "$TMP_ROOT/exact-step.json" > "$TMP_ROOT/email-expected.json"
+if python3 -I "$ROOT/tools/cockpit/cockpit-sync.py" --check-card < "$TMP_ROOT/email-expected.json" > "$TMP_ROOT/email-exp.out" 2>&1; then
+  fail 'an expected result with an e-mail address was accepted'
+fi
+grep -Fq 'Expected result contains an e-mail address' "$TMP_ROOT/email-exp.out" || fail "the e-mail expected result was not named: $(<"$TMP_ROOT/email-exp.out")"
+pass 'exact steps: a step or expected result with an e-mail address is refused by name; the account by role is accepted'
 # One correct-card with an exact step; the card renders at the next refresh, which verifies clean.
 in_sync_home bash "$ROOT/bin/fm-captain-hold.sh" correct-card vague-step --context-file "$TMP_ROOT/exact-step.json" > "$TMP_ROOT/exact.out" 2>&1 \
   || fail "correct-card refused an exact step: $(<"$TMP_ROOT/exact.out")"

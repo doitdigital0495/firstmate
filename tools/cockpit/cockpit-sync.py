@@ -792,6 +792,12 @@ def step_problems(step):
     return missing
 
 
+# plain() masks every e-mail address on the page as "[e-mail]", so a card that carries one shows the captain a
+# placeholder where the account should be. This is the same pattern as plain(), kept apart so the masking stays as is.
+STEP_EMAIL = re.compile(r'[\w.+-]+@[\w-]+\.[\w.]+')
+EMAIL_ADVICE = 'contains an e-mail address, which the page masks as "[e-mail]"; write the account by role or login name (for example "your Geris admin login") instead'
+
+
 def card_step_problems(steps, expected):
     """Plain-language problems of a Task card's steps and expected result; one item per failing step."""
     if not steps:
@@ -801,10 +807,15 @@ def card_step_problems(steps, expected):
         parts = step_problems(step)
         if parts:
             out.append(f'Step {number} lacks ' + ' and '.join(f'({p}) {STEP_PARTS[p]}' for p in parts))
+        if STEP_EMAIL.search(step):
+            out.append(f'Step {number} {EMAIL_ADVICE}')
     if not expected:
         out.append('Expected result')
-    elif not QUOTED.search(expected):
-        out.append('Expected result lacks (e) quoted heading, label, number or state')
+    else:
+        if not QUOTED.search(expected):
+            out.append('Expected result lacks (e) quoted heading, label, number or state')
+        if STEP_EMAIL.search(expected):
+            out.append(f'Expected result {EMAIL_ADVICE}')
     return out
 
 

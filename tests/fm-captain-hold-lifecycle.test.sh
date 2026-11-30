@@ -6199,6 +6199,14 @@ CASES
     task_context "$step"
     out=$(run_captain "$home" correct-card sample-old --context-file "$home/context.json" 2>&1) || fail "correct-card refused an exact step: $out"
     assert_contains "$(tasks_in "$home" show sample-old --full)" 'Merchant ID' "the exact step is not on the record"
+    # An e-mail address in a step is refused by step number (the page masks it); the account by role is accepted.
+    task_context "${step/signed in as the Demo admin/signed in as demo-admin@example.com}"
+    if out=$(hold_task sample-email); then fail "a step with an e-mail address was accepted"; fi
+    assert_contains "$out" 'Step 1 contains an e-mail address' "the refusal did not name the step with the e-mail address"
+    assert_contains "$out" 'by role or login name' "the refusal did not say to write the account by role"
+    if run_captain "$home" open sample-email >/dev/null 2>&1; then fail "a refused e-mail step created a call"; fi
+    task_context "${step/signed in as the Demo admin/signed in as your Demo admin login}"
+    out=$(hold_task sample-role) || fail "a step naming the account by role was refused: $out"
     pass "a Task step must name URL, account, quoted labels, quoted entry and quoted result; hold and correct-card refuse a vague step by part and accept an exact one"
   ) || exit 1
 }

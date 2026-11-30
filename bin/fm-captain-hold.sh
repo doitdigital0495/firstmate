@@ -138,7 +138,8 @@
 # states all of: (a) the full https:// URL to open (the tailnet URL for anything we
 # host, never localhost or a private address; for a non-web action the exact
 # application, menu path with > and button label), (b) the account to be signed in
-# as, by role or login name and never a secret value, or "no sign-in", (c) the
+# as, by role or login name, never a secret value or an e-mail address (the page
+# masks it as "[e-mail]"; write "your Geris admin login"), or "no sign-in", (c) the
 # exact visible label of every control to click or field to fill, in quotes, in
 # the order he meets them, (d) the exact text or value to enter, in quotes, when
 # any, and (e) the exact result he should see afterwards, in quotes (heading,
