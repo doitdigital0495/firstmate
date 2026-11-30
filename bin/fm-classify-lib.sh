@@ -1366,13 +1366,13 @@ EOF
 # before any read - a cheap builtin, unlike fm_wake_latest_event's O_NOFOLLOW
 # subprocess read, which exists for that function's much narrower payload-driven
 # path resolution rather than this directory-local glob.
-status_open_decisions() {  # <status-file> [<kind>]
-  local f=$1 kind=${2:-} resolve held
+status_open_decisions() {  # <status-file> [<kind>] [timed: insert epoch-or-unknown before summary]
+  local f=$1 kind=${2:-} timed=${3:-} resolve held
   [ -f "$f" ] && [ -r "$f" ] && [ ! -L "$f" ] || return 0
   kind=$(_fm_status_kind "$f" "$kind")
   resolve=${FM_CLASSIFY_RESOLVE_VERB:-$FM_CLASSIFY_RESOLVE_VERB_DEFAULT}
   held=${FM_CLASSIFY_CAPTAIN_HELD_VERB:-$FM_CLASSIFY_CAPTAIN_HELD_VERB_DEFAULT}
-  _fm_decision_fold_file '' "$f" "$resolve" "$held" "$kind"
+  _fm_decision_fold_file '' "$f" "$resolve" "$held" "$kind" "$timed"
 }
 
 # Resolve the log's current declaration at one boundary for crew-state consumers.

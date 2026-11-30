@@ -7,6 +7,7 @@
 #   fm-procevent-lavish.sh terminal <result-file>
 #   fm-procevent-lavish.sh silent <result-file>
 #   fm-procevent-lavish.sh answers <result-file>
+#   fm-procevent-lavish.sh record-orders <source-id> <sequence> <result-file>
 #   fm-procevent-lavish.sh parent-event <source-id> <sequence> <result-file> [<owner-task>]
 #   fm-procevent-lavish.sh reconciles <result-file>
 #   fm-procevent-lavish.sh actions <result-file>
@@ -1017,6 +1018,90 @@ cmd_reply() {
 
 cmd_answers() { cmd_choice_rows answers "$@"; }
 
+# Called under the captured source's publication lock before its existing wake.
+# Only an explicit FIRSTMATE, please prefix in captain-authored prose opts in;
+# a card label, selection, ordinary feedback or decision is not an order.
+# The sibling .orders is the capture's receipt, exposed by read and the wake.
+cmd_record_orders() (
+  local id=$1 seq=$2 file=$3 receipt rows idx encoded order task title body out route=0 destination tmp
+  [ -f "$file" ] && [ ! -L "$file" ] || return 1
+  [[ "$id" =~ ^lavish-[a-f0-9]+$ && "$seq" =~ ^[0-9]+$ ]] || return 1
+  case "$(cmd_classify "$file")" in feedback|ended) ;; *) return 0 ;; esac
+  receipt="${file%.result}.orders"
+  if [ -e "$receipt" ] || [ -L "$receipt" ]; then
+    [ -f "$receipt" ] && [ ! -L "$receipt" ]
+    return $?
+  fi
+  rows=$(perl -MJSON::PP -MMIME::Base64=encode_base64 -e "$(lavish_result_parser)"'
+    my ($form, $want, $items, $bad) = lavish_result($ARGV[0], "prompts|feedback");
+    defined $form && !$bad && @$items == $want or exit 1;
+    for my $i (0 .. $#$items) {
+      my $item = $items->[$i];
+      my $tag = $item->{tag} // "";
+      my $text = $item->{prompt} // "";
+      if ($tag eq "choice") {
+        next unless $text =~ /(?:\A|\n)Context data:\s*(\{.*\})\s*\z/s;
+        my $ctx = eval { decode_json($1) };
+        next unless ref($ctx) eq "HASH";
+        if (($ctx->{schema} // "") eq "fm-bearings-answer.v1") {
+          next if ($ctx->{selection} // "") eq "reconcile";
+          $text = $ctx->{note};
+        } elsif (!exists($ctx->{schema})) {
+          $text = $ctx->{answer};
+        } else { next }
+        next if !defined($text) || ref($text);
+        utf8::encode($text);
+      } elsif ($tag eq "message") {
+        $text = $item->{text} // "" unless length $text;
+      } else { next }
+      next unless $text =~ s/\A\s*FIRSTMATE\s*,\s*please\b[\s:,-]*//i;
+      $text =~ s/\r\n?/\n/g;
+      $text =~ s/[\x00-\x08\x0b-\x1f\x7f]+/ /g;
+      $text =~ s/^\s+|\s+$//g;
+      print join("\t", $i + 1, encode_base64($text, "")), "\n" if length $text;
+    }
+  ' "$file") || return 1
+  [ -n "$rows" ] || return 0
+  # shellcheck source=bin/fm-parent-channel-lib.sh disable=SC1091
+  . "$SCRIPT_DIR/fm-parent-channel-lib.sh"
+  fm_parent_channel_destination "$FM_HOME" "${FM_STATE_OVERRIDE:-$FM_HOME/state}" >/dev/null || route=$?
+  case "$route:${FM_PARENT_CHANNEL_ROUTE:-}" in
+    1:) destination=$FM_HOME ;;
+    0:local) destination=$FM_SECONDMATE_PARENT_HOME ;;
+    *) destination='' ;;
+  esac
+  tmp=$(umask 077; mktemp "${receipt}.XXXXXX") || return 1
+  trap 'rm -f -- "$tmp"' EXIT
+  while IFS=$'\t' read -r idx encoded; do
+    order=$(perl -MMIME::Base64=decode_base64 -e 'print decode_base64($ARGV[0])' "$encoded") || return 1
+    task="fm-order-${id#lavish-}-$seq-$idx"
+    title=${order%%$'\n'*}
+    title="Captain order: ${title:0:100}"
+    body=$(printf 'Captain order from board %s, round %s, item %s\n\n%s' "$id" "$seq" "$idx" "$order")
+    if [ -z "$destination" ]; then
+      printf 'Order not queued: the board host has no local route to the main backlog.\n' >> "$tmp" || return 1
+    elif out=$(
+      if [ "$destination" != "$FM_HOME" ]; then
+        unset FM_DATA_OVERRIDE FM_STATE_OVERRIDE FM_CONFIG_OVERRIDE FM_PROJECTS_OVERRIDE
+      fi
+      export FM_HOME="$destination"
+      if "$SCRIPT_DIR/fm-tasks-axi.sh" show "$task" >/dev/null 2>&1; then exit 0; fi
+      "$SCRIPT_DIR/fm-tasks-axi.sh" add "$task" "$title" --kind ship --repo firstmate --body "$body" 2>&1 \
+        && "$SCRIPT_DIR/fm-tasks-axi.sh" show "$task" >/dev/null
+    ); then
+      printf 'Order queued: %s\n' "$task" >> "$tmp" || return 1
+    else
+      printf 'Order not queued: %s\n' "$(fm_parent_channel_clean_note "$out")" >> "$tmp" || return 1
+    fi
+  done <<< "$rows"
+  mv -f -- "$tmp" "$receipt"
+)
+
+read_order_receipt() {  # <result-file>
+  local receipt="${1%.result}.orders"
+  if [ -f "$receipt" ] && [ ! -L "$receipt" ]; then cat "$receipt"; fi
+}
+
 cmd_parent_event() {  # <source-id> <sequence> <result-file> [<owner-task>]
   local id=${1-} seq=${2-} file=${3-} owner=${4-} state content_rc
   [ -n "$id" ] && [ -n "$seq" ] && [ -n "$file" ] || usage
@@ -1032,8 +1117,10 @@ cmd_parent_event() {  # <source-id> <sequence> <result-file> [<owner-task>]
       ;;
     *) return 1 ;;
   esac
-  printf 'board-answer: captain answered board round %s (session %s, owning task %s)\n' \
-    "$seq" "$id" "${owner:-none}"
+  local receipt
+  receipt=$(read_order_receipt "$file")
+  printf 'board-answer: captain answered board round %s (session %s, owning task %s)%s\n' \
+    "$seq" "$id" "${owner:-none}" "${receipt:+; $receipt}"
 }
 cmd_reconciles() { cmd_choice_rows reconciles "$@"; }
 
@@ -1162,7 +1249,8 @@ cmd_read() {
       print "ANNOTATIONS: (none)\n";
     }
     print "END LAVISH RESULT ($presented of $want)\n";
-  ' "$file" "$lifecycle" "$session_ended"
+  ' "$file" "$lifecycle" "$session_ended" || return $?
+  read_order_receipt "$file"
 }
 
 case "${1-}" in
@@ -1175,6 +1263,7 @@ case "${1-}" in
   terminal)  shift; cmd_terminal "$@" ;;
   silent)    shift; cmd_silent "$@" ;;
   answers)   shift; cmd_answers "$@" ;;
+  record-orders) shift; [ "$#" -eq 3 ] || usage; cmd_record_orders "$@" ;;
   parent-event) shift; cmd_parent_event "$@" ;;
   reconciles) shift; cmd_reconciles "$@" ;;
   actions)   shift; cmd_actions "$@" ;;

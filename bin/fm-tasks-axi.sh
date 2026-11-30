@@ -91,8 +91,10 @@
 #               one parser of its rows. Read-only; exits 1 when a read fails.
 #
 # `queued-count` is the cockpit budget line's read: it prints one
-# `queued=<n> limit=30` line, the number of Queued rows this home holds against
-# the same cap the lapse line uses, and exits 1 when the backlog cannot be read.
+# `queued=<n> limit=30` line and exits 1 when the backlog cannot be read.
+# The same limit gates add/create and reopen into Queued, including held rows.
+# At capacity, review the named row first: close it if obsolete, or dispatch
+# ready work. The wrapper does not close anything to make room.
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -102,7 +104,7 @@ DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 PROJECTS="${FM_PROJECTS_OVERRIDE:-$FM_HOME/projects}"
-LAPSE_QUEUED_LIMIT=30
+QUEUED_LIMIT=30
 LAPSE_AGE_DAYS=14
 ARCHIVE_AGE_DAYS=14
 # shellcheck source=bin/fm-tasks-axi-lib.sh disable=SC1091
@@ -144,6 +146,11 @@ absolute_from_caller() {  # <path-value>
 }
 
 ARGS=()
+admission=0
+case "${1:-}" in add|create|reopen) admission=1 ;; esac
+if [ "$#" -eq 2 ]; then
+  case "$2" in -h|--help) admission=0 ;; esac
+fi
 path_value_next=0
 for arg in "$@"; do
   if [ "$path_value_next" = 1 ]; then
@@ -154,6 +161,10 @@ for arg in "$@"; do
   case "$arg" in
     --file|--file=*)
       fail "this command always addresses this home's backlog at $DATA; drop --file, or run tasks-axi directly for another backlog"
+      ;;
+    --backend|--backend=*)
+      [ "$admission" -eq 0 ] || fail 'queue admission uses the configured backend; drop --backend'
+      ARGS+=("$arg")
       ;;
     --start)
       case "${1:-}" in
@@ -281,7 +292,7 @@ lapse_command() {  # lapse-due | lapse
   # Shadow counts the rows it would have closed, so the wake-worthy line reads
   # the same before and after the switch is turned on.
   if [ "$mode" = on ] && [ "$cmd" = lapse ]; then total=$((total - closed)); else total=$((total - due)); fi
-  [ "$total" -le "$LAPSE_QUEUED_LIMIT" ] || printf 'queued-over-limit queued=%s limit=%s\n' "$total" "$LAPSE_QUEUED_LIMIT"
+  [ "$total" -le "$QUEUED_LIMIT" ] || printf 'queued-over-limit queued=%s limit=%s\n' "$total" "$QUEUED_LIMIT"
   return "$rc"
 }
 # Every closed row as a tasks-axi `list --fields closed` line: the live Done
@@ -387,14 +398,50 @@ archive_due_command() {
     }
   ' <(printf '%s\n' "$open") <(printf '%s\n' "$closed")
 }
-queued_count_command() {
-  local rows line total=0
-  rows=$(tasks-axi list --state queued 2>/dev/null) || { printf 'fm-tasks-axi: cannot read the backlog\n' >&2; return 1; }
+read_queue() {  # sets queued, first, review, already_queued
+  local rows line id since oldest='' reopen_id=${1-}
+  queued=0 first='' review='' already_queued=0
+  rows=$(tasks-axi list --state queued --fields held,blocked,created) || return 1
   while IFS= read -r line; do
-    case "$line" in "  "[!\ ]*,queued,*) total=$((total + 1)) ;; esac
+    case "$line" in "  "[!\ ]*,queued,*) ;; *) continue ;; esac
+    id=${line#  }; id=${id%%,*}
+    queued=$((queued + 1))
+    [ -n "$first" ] || first=$id
+    [ "$id" != "$reopen_id" ] || already_queued=1
+    case "$line" in
+      *,no,no,????-??-??)
+        since=${line##*,}
+        if [ -z "$oldest" ] || [[ "$since" < "$oldest" ]]; then
+          review=$id oldest=$since
+        fi
+        ;;
+    esac
   done <<< "$rows"
-  printf 'queued=%s limit=%s\n' "$total" "$LAPSE_QUEUED_LIMIT"
+  # Refuse a successful but unreadable backend response rather than assume zero.
+  grep -Fxq "count: $queued" <<< "$rows"
 }
+queued_count_command() {
+  local queued first review already_queued
+  read_queue || { printf 'fm-tasks-axi: cannot read the backlog\n' >&2; return 1; }
+  printf 'queued=%s limit=%s\n' "$queued" "$QUEUED_LIMIT"
+}
+
+if [ "$admission" -eq 1 ]; then
+  # Serialize the count and write across all admissions to this backlog.
+  # shellcheck source=bin/fm-wake-lib.sh disable=SC1091
+  . "$SCRIPT_DIR/fm-wake-lib.sh"
+  queue_lock="$FM_BACKLOG_AXI_ROOT/.fm-queue-admission.lock"
+  fm_lock_acquire_wait "$queue_lock" || fail 'cannot lock the backlog for queue admission'
+  trap 'fm_lock_release "$queue_lock"' EXIT
+  reopen_id=''
+  [ "$1" != reopen ] || reopen_id=${2-}
+  read_queue "$reopen_id" || fail 'cannot read the backlog; no row was queued'
+  if [ "$already_queued" -eq 0 ] && [ "$queued" -ge "$QUEUED_LIMIT" ]; then
+    fail "queue limit reached ($queued/$QUEUED_LIMIT); review ${review:-$first} first: close it if obsolete or dispatch ready work to free a slot before retrying"
+  fi
+  tasks-axi "${ARGS[@]}"
+  exit $?
+fi
 case "${1:-}" in
   queued-count)
     [ "$#" -eq 1 ] || fail "queued-count takes no arguments"

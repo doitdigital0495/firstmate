@@ -379,12 +379,12 @@ test_lapse_queue_limit_line() {
   local dir out i
   dir=$(lapse_home lapse-limit)
   for i in $(seq 1 31); do
-    lapse_wrapper "$dir" add "hold-$i" "held $i" --repo r1 >/dev/null
+    TASKS_AXI_FILE="$dir/data/backlog.md" tasks-axi add "hold-$i" "held $i" --repo r1 >/dev/null
     lapse_wrapper "$dir" hold "hold-$i" --reason "waiting" --kind captain >/dev/null
   done
   out=$(lapse_wrapper "$dir" lapse-due) || fail "lapse-due failed"
   assert_contains "$out" "queued-over-limit queued=31 limit=30" "31 queued rows must report the over-limit line"
-  lapse_wrapper "$dir" add due-1 "old" --repo r1 >/dev/null
+  TASKS_AXI_FILE="$dir/data/backlog.md" tasks-axi add due-1 "old" --repo r1 >/dev/null
   lapse_since "$dir" due-1 2020-01-01
   out=$(lapse_wrapper "$dir" lapse-due)
   assert_contains "$out" "queued-over-limit queued=31 limit=30" "the shadow count must exclude the row it would close"
@@ -393,6 +393,28 @@ test_lapse_queue_limit_line() {
   out=$(lapse_wrapper "$dir" lapse-due)
   assert_not_contains "$out" "queued-over-limit" "30 queued rows after the lapse must not report"
   pass "lapse reports one over-limit line only while the home would still exceed 30 queued rows"
+}
+
+test_queue_admission_limit() {
+  local dir out i pid1 pid2 rc1=0 rc2=0
+  dir=$(make_split queue-limit)
+  for i in $(seq 1 29); do
+    wrapper_from_code "$dir" add "row-$i" "queued row $i" >/dev/null || fail "could not fill test queue"
+  done
+  wrapper_from_code "$dir" add row-30 'the first contender' > "$dir/first.out" 2>&1 & pid1=$!
+  wrapper_from_code "$dir" create row-31 'the second contender' > "$dir/second.out" 2>&1 & pid2=$!
+  wait "$pid1" || rc1=$?
+  wait "$pid2" || rc2=$?
+  case "$rc1:$rc2" in 0:2|2:0) ;; *) fail "exactly one writer may take the final slot: $rc1/$rc2" ;; esac
+  assert_equals 'queued=30 limit=30' "$(wrapper_from_code "$dir" queued-count)" 'the cockpit count and admission must agree'
+  out=$(wrapper_from_code "$dir" add over-cap 'do not create' --body --help 2>&1) \
+    && fail 'add bypassed the full queue'
+  assert_contains "$out" 'queue limit reached (30/30); review row-1 first' 'refusal did not name what to close first'
+  wrapper_from_code "$dir" 'done' row-1 >/dev/null || fail 'could not close an obsolete row'
+  wrapper_from_code "$dir" add new-row 'fits the freed slot' >/dev/null || fail 'refused an available slot'
+  out=$(wrapper_from_code "$dir" reopen row-1 2>&1) && fail 'reopen exceeded the same cap'
+  assert_contains "$out" 'queue limit reached (30/30)' 'reopen did not report the cap'
+  pass 'queue admission refuses row 31, serializes the last slot, and resumes when a slot is freed'
 }
 
 test_lapse_unreadable_history_closes_nothing() {
@@ -493,6 +515,7 @@ if [ "$HAVE_TASKS_AXI" = 1 ]; then
   test_lapse_due_and_close
   test_lapse_single_row_leaves_done_untouched
   test_lapse_queue_limit_line
+  test_queue_admission_limit
   test_lapse_unreadable_history_closes_nothing
   test_archive_due
   test_queued_count_for_budget_line
