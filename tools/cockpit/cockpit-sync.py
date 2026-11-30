@@ -33,7 +33,8 @@ Scope (environment fallbacks are shown where available; environment lists are co
                        (scoped refreshes use cockpit-truth.<scope>.json). Audit reads these files
                        from --state, HOME/state and each registered local secondmate's state
                        unless --out is supplied. Output: STATUS<TAB>KIND<TAB>KEY (STATUS is
-                       MISSING or on-cockpit). --goal-items-stdin audits only a goals[] array
+                       MISSING or on-cockpit; agent-first holds and stale keys, which are defects for their
+                       owners, are not listed). --goal-items-stdin audits only a goals[] array
                        supplied by the caller and appends a wake episode id for reached items.
   --state DIR          audit: override the local state directory (e.g. for the goal driver)
 Page options:
@@ -41,8 +42,12 @@ Page options:
   --section ID         id of the page's decisions section (repeatable; default captain-door, beslissingen)
   --ignore-question RE data-lavish-question values that are page controls, not captain questions
 
-Exit codes: 0 ok, 1 verify found a stale page, 2 a source could not be read (truth file untouched).
-Mismatches between goal marks and reality are findings, not failures: sync still exits 0 and lists them.
+Exit codes: 0 ok, 1 verify found a stale page or a defect, 2 a source could not be read (truth file untouched).
+Mismatches between goal marks and reality are findings: sync still exits 0 and lists them. Five kinds are defects
+(incomplete-captain-card, captain-wait-not-captain-class, answered-not-marked, unrouted-decision-key,
+stale-decision-key): --verify-page prints one DEFECT line per kind, in fix order, with count, owner, first keys and
+the one fix, and exits 1. A wrong card text is corrected at its source with
+`bin/fm-captain-hold.sh correct-card TASK --context-file FILE`; the next sync renders the corrected card.
 
 truth JSON (schema fm-cockpit-truth.v1; no timestamps, so an unchanged world writes nothing):
   goals[]      {id, title, done_when, driven, items[]}
@@ -55,15 +60,21 @@ truth JSON (schema fm-cockpit-truth.v1; no timestamps, so an unchanged world wri
                 pr: null | {url, state: merged|open|closed|unknown, draft, checks: passing|failing|pending|conflict|none}}
                status: done|running|startable|waiting|open-captain|dropped
                optional goal_item_title: goal-list label override from the item or its linked task metadata
-  mismatches[] {key, kind, text}
+  mismatches[] {key, kind, text, owner?}
                a needs-decision status key reaches section1 only through a captain hold or an open captain
-               goal item; any other open key is listed here for firstmate to hold or resolve
+               goal item; any other open key is listed here for firstmate to hold or resolve.
+               owner names who fixes a defect kind (see exit codes)
   section1     {must[], can[], later[]}
+               built from one test, can the captain act now: a hold or captain goal item is a card only when
+               no agent work stands before it (an open blocker that is not itself a captain call, or a goal
+               item waiting on or after an unfinished agent item) and its card is complete: title, Purpose,
+               and either steps with a URL or click path plus the expected result (Task) or at least two
+               options each with its effect plus a recommendation (Question). Anything else is agent work for
+               the goal pusher, or an incomplete-captain-card defect; it is never rendered.
     entry      {key, aliases[], title, type: vraag|taak, about, question, goal_links:{id:title},
-                options[{value,label,detail}], recommendation, blocks[], sources[], missing[]}
+                options[{value,label,detail}], recommendation, blocks[], sources[]}
     Taak adds  steps:{record key:[authored steps in order]}, expected
     group      optional other_projects label, within its normal priority bucket
-    missing    legacy field names (English): rendered explicitly as MISSING and reported as MISMATCH
   out_of_scope number of holds and decisions left out by --scope or goal selection
   budget_lines[] one lean-memory line per home this cockpit shows, placed by the same --scope rule as captain
                entries (the goal home only when the scope names main; a secondmate when the scope names it or
@@ -90,8 +101,8 @@ Page contract checked by --verify-page:
   - a goal link resolves exactly once to a visible same-page goal card; unscoped goal
     references for Other Projects do not change the scoped goal views or counts
   - missing, out-of-order or stale fields, keyed content outside section 1 and answered or
-    duplicate cards block publish; only truth-declared legacy MISSING markers are accepted;
-    a page still carrying the old Dutch labels (Vraag, Taak, Waarvoor, Doel, ONTBREEKT) is read as valid until it is
+    duplicate cards block publish;
+    a page still carrying the old Dutch labels (Vraag, Taak, Waarvoor, Doel) is read as valid until it is
     rebuilt, and every rebuild writes English
   - the goal cards, drive KPI, per-goal KPI lines and all ring counts match the scoped truth.
     The lines show drive readiness separately from done/total, startable, running, waiting and waits on you.
@@ -401,11 +412,39 @@ def deferred_until(kind, target, now):
     return kind == 'until' and target.isdigit() and now < int(target)
 
 
+def agent_open_ids(goal):
+    return {item['id'] for item in goal['items']
+            if item['class'] != 'captain' and item.get('status', item['state']) not in CLOSED}
+
+
+def agent_first(item, agent_open):
+    """True when agent work still stands before a captain item: it is agent work, never the captain's page."""
+    kind, _, target = (item.get('wait_on') or '').partition(':')
+    return (kind in ('item', 'external') and target in agent_open) or not agent_open.isdisjoint(item.get('after') or [])
+
+
+def goal_links(goals):
+    """task or item id -> [(goal, item)] it belongs to."""
+    links = {}
+    for goal in goals:
+        for item in goal['items']:
+            for name in {item['id'], item['task']} - {None}:
+                links.setdefault(name, []).append((goal, item))
+    return links
+
+
+def hold_agent_first(row, held, links):
+    """A held captain call has agent work before it: an open blocker that is not itself a captain call,
+    or a linked captain goal item that waits on agent work."""
+    blockers = [b for b in re.split(r'[,\s]+', row.get('blocked_by') or '') if b not in ('', '-', 'none')]
+    return (any(b not in held for b in blockers)
+            or any(i['class'] == 'captain' and agent_first(i, agent_open_ids(g)) for g, i in links.get(row['id'], [])))
+
+
 def waiting_goal_items(goals):
     now = int(time.time())
     for goal in goals:
-        agent_open = {item['id'] for item in goal['items']
-                      if item['class'] != 'captain' and item.get('status', item['state']) not in CLOSED}
+        agent_open = agent_open_ids(goal)
         for item in goal['items']:
             if item['state'] in CLOSED:
                 continue
@@ -413,8 +452,7 @@ def waiting_goal_items(goals):
             kind, _, target = wait.partition(':')
             explicit = item['state'] == 'waiting' and wait.startswith('captain:')
             if item['class'] == 'captain':
-                if ((kind in ('item', 'external') and target in agent_open)
-                        or not agent_open.isdisjoint(item.get('after') or [])
+                if (agent_first(item, agent_open)
                         or (item['state'] == 'waiting' and deferred_until(kind, target, now))):
                     continue
             elif not explicit:
@@ -432,13 +470,14 @@ def coverage_paths(home, state):
 def audit_captain_waiting(args):
     home = Path(args.goal_home).resolve()
     state = args.state or home / 'state'
-    sources = set()
+    sources, stale = set(), set()  # a stale key is its writer's defect to resolve, not a card the cockpit lacks
     for path in [Path(args.out)] if args.out else coverage_paths(home, state):
         if path.is_symlink() or not path.is_file():
             continue
         truth = json.loads(path.read_text(encoding='utf-8'))
         if truth.get('schema') != SCHEMA:
             raise SyncError(f'{path} is not a {SCHEMA} file')
+        stale |= {m['key'] for m in truth['mismatches'] if m['kind'] == 'stale-decision-key'}
         for bucket in CAPTAIN_BUCKETS:
             for e in truth['section1'][bucket]:
                 if e.get('type') in ('vraag', 'taak'):
@@ -469,12 +508,15 @@ def audit_captain_waiting(args):
         if wait and item['class'] != 'captain':
             emit(False, 'goal-class', key, episode)
     if not args.goal_items_stdin:
-        for row in captain_hold_rows(home):
+        holds = captain_hold_rows(home)
+        links, held = goal_links(goals), {row['id'] for row in holds}
+        for row in holds:
             task = row['id']
-            emit(f'captain hold {task} (main)' in sources, 'hold', task)
+            if not hold_agent_first(row, held, links):
+                emit(f'captain hold {task} (main)' in sources, 'hold', task)
         reserved, decisions = open_decisions(home, state)
         for task, key, _ in decisions:
-            if key != 'default' and not key.startswith(reserved):
+            if key != 'default' and not key.startswith(reserved) and key not in stale:
                 emit(f'needs-decision {key} ({task})' in sources, 'decision', f'{task}/{key}')
     for row in rows:
         print('\t'.join(row if args.goal_items_stdin else row[:3]))
@@ -731,6 +773,17 @@ def missing_captain_fields(row):
     return missing
 
 
+def item_owner(goal, item):
+    return f'{item.get("owner") or "unassigned"} (goal {goal["id"]})'
+
+
+def card_owner(row):
+    """Who must complete an incomplete card: the home that holds the call, or the goal item's owner."""
+    source = next(iter(row['sources']), '')
+    hold = re.fullmatch(r'captain hold (\S+) \((.+)\)', source)
+    return f'home {hold[2]}' if hold else source
+
+
 def captain_hold_rows(home):
     has_backlog = (home / 'data' / 'backlog.md').is_file() or (home / '.tasks.toml').is_file()
     return [r for r in held_rows(home) if r.get('hold_kind') == 'captain'] if has_backlog else []
@@ -738,11 +791,7 @@ def captain_hold_rows(home):
 
 def captain_list(goals, dropped, homes, scope, sm_projects, decisions, extra_waits):
     """scope is a Scope."""
-    links = {}  # task or item id -> goal items it belongs to
-    for goal in goals:
-        for item in goal['items']:
-            for name in {item['id'], item['task']} - {None}:
-                links.setdefault(name, []).append((goal, item))
+    links = goal_links(goals)
     dropped_links = {}
     for goal in dropped:
         for item in goal['items']:
@@ -805,7 +854,8 @@ def captain_list(goals, dropped, homes, scope, sm_projects, decisions, extra_wai
                 blockers.setdefault(other, []).append(row['id'])
 
     for name, home in homes:
-        rows = [row for row in rows_by_home[name] if row.get('hold_kind') == 'captain']
+        rows = [row for row in rows_by_home[name]
+                if row.get('hold_kind') == 'captain' and not hold_agent_first(row, held, links)]
         # the list truncates titles and bodies and omits the repo, so each held record is shown in full
         with ThreadPoolExecutor(max_workers=8) as pool:
             records = list(pool.map(lambda row: show_task(home, row['id']), rows))
@@ -869,11 +919,12 @@ def captain_list(goals, dropped, homes, scope, sm_projects, decisions, extra_wai
         if item['status'] in CLOSED:
             continue
         if wait and item['class'] != 'captain':
-            mismatches.append({'key': key, 'kind': 'captain-wait-not-captain-class',
+            mismatches.append({'key': key, 'kind': 'captain-wait-not-captain-class', 'owner': item_owner(goal, item),
                                'text': 'captain wait needs a captain-class item with a Section 1 card'})
+            continue  # not a captain item, so no card: its goal owner reclassifies it
         task = item['task']
         if not wait and task and task not in held and 'Captain decision:' in known.get(task, ''):
-            mismatches.append({'key': key, 'kind': 'answered-not-marked',
+            mismatches.append({'key': key, 'kind': 'answered-not-marked', 'owner': item_owner(goal, item),
                                'text': f'the captain already answered {task}, the item is not marked done'})
             continue
         context = item.get('captain_card') or {}
@@ -918,10 +969,10 @@ def captain_list(goals, dropped, homes, scope, sm_projects, decisions, extra_wai
             if target in held or kind != 'native':  # an unrouted key is its own cockpit's finding
                 skipped += 1
             elif target in known:
-                mismatches.append({'key': label, 'kind': 'stale-decision-key',
+                mismatches.append({'key': label, 'kind': 'stale-decision-key', 'owner': f'task {task}',
                                    'text': f'{task} still lists {key} as open, but {target} is no longer held'})
             else:
-                mismatches.append({'key': label, 'kind': 'unrouted-decision-key',
+                mismatches.append({'key': label, 'kind': 'unrouted-decision-key', 'owner': f'home {name}',
                                    'text': f'{task} has an open question with no captain hold or captain goal item; '
                                            f'hold it or resolve it: {plain(note, 160)}'})
 
@@ -930,9 +981,11 @@ def captain_list(goals, dropped, homes, scope, sm_projects, decisions, extra_wai
         e = row['entry']
         if e.pop('other_project', False):
             e['group'] = 'other_projects'
-        e['missing'] = missing_captain_fields(e)
-        mismatches.extend({'key': e['key'], 'kind': 'incomplete-captain-card', 'text': f'MISSING: {field}'}
-                          for field in e['missing'])
+        missing = missing_captain_fields(e)
+        if missing:  # a card the captain cannot act on is a defect with an owner, never a vague card
+            mismatches.append({'key': e['key'], 'kind': 'incomplete-captain-card', 'owner': card_owner(e),
+                               'text': f'not shown, missing: {", ".join(missing)}'})
+            continue
         section[row['bucket']].append(e)
     return section, mismatches, skipped
 
@@ -1134,6 +1187,37 @@ def set_banner(page, reason):
         write_atomic(page, updated)
 
 
+# What --verify-page fails on besides the page itself, in the order to fix it: kind, meaning, the one fix.
+DEFECTS = (
+    ('incomplete-captain-card', 'a captain card lacks a required field and is not shown',
+     'complete it with bin/fm-captain-hold.sh correct-card TASK --context-file FILE (a goal item: bin/fm-goal.sh edit GOAL)'),
+    ('captain-wait-not-captain-class', 'a captain wait sits on an item that is not captain-class',
+     'make the item captain-class with a captain-card through bin/fm-goal.sh edit GOAL'),
+    ('answered-not-marked', 'the captain answered, the goal item is still open',
+     'bin/fm-goal.sh mark GOAL ITEM done -- RESULT'),
+    ('unrouted-decision-key', 'an open worker question reaches no captain hold or goal item',
+     'hold it with bin/fm-captain-hold.sh hold TASK ..., or answer it and append its resolved line'),
+    ('stale-decision-key', 'a status log lists an answered question as open',
+     'its writer appends "resolved [key=KEY]: how" to that status log'),
+)
+
+
+def defect_report(truth):
+    """The short ordered fix list: one line per defect kind with its count, owners, first keys and fix."""
+    found = {}
+    for mismatch in truth['mismatches']:
+        found.setdefault(mismatch['kind'], []).append(mismatch)
+    lines = []
+    for kind, meaning, fix in DEFECTS:
+        rows = found.get(kind, [])
+        if rows:
+            owners = sorted({m.get('owner') or 'record owner' for m in rows})
+            keys = ', '.join(m['key'] for m in rows[:3]) + (f' (+{len(rows) - 3} more)' if len(rows) > 3 else '')
+            lines.append(f'{len(lines) + 1}. {kind} x{len(rows)}: {meaning}. owner: {", ".join(owners[:3])}'
+                         f'{" and more" if len(owners) > 3 else ""}. fix: {fix}. keys: {keys}')
+    return lines
+
+
 def verify_page(page, truth, sections, ignore):
     parsed = GoalPage(page)
     problems = []
@@ -1275,10 +1359,13 @@ def main(argv=None):
             problems = verify_page(args.verify_page.read_text(encoding='utf-8'), truth,
                                    args.section or DECISION_SECTIONS,
                                    [PAGE_CONTROL.pattern, *(args.ignore_question or [])])
+            defects = defect_report(truth)
             for problem in problems:
                 print('STALE: ' + problem)
-            print(f'cockpit verify: {len(problems)} problem(s)')
-            return 1 if problems else 0
+            for line in defects:
+                print('DEFECT ' + line)
+            print(f'cockpit verify: {len(problems)} problem(s), {len(defects)} kind(s) of defect to fix')
+            return 1 if problems or defects else 0
         if not args.goal_home:
             parser.error('--goal-home (or COCKPIT_GOAL_HOME) is required')
         if args.captain_waiting:

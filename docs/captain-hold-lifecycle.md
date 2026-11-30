@@ -213,6 +213,7 @@ Only `answer` with the captain's words or evidence-backed `reconcile close` reso
 ## Structured question context
 
 `bin/fm-captain-hold.sh --help` owns the versioned question-context storage, codec, plain-language rule, explicit close modes, active-lifecycle immutability and guarded-answer/retry contract.
+`correct-card` is the one explicit exception to that immutability: it replaces an open call's context in place after the same validation, so a wrong card is fixed at its source and the cockpit shows the corrected card at its next refresh.
 That rule makes the writer refuse a context that does not tell a non-technical manager what the call is about and what answering it is for, so every newly written call explains itself.
 The canonical snapshot and home summary preserve that validated context; the separate live board offers a context-less call only a free-text answer, marks any call without that explanation as needing one, and keeps malformed, stale and ambiguous calls visible but read-only.
 The live board page (`bin/fm-live-board.sh`) queues a Lavish choice carrying that close mode and lifecycle, and `bin/fm-procevent-lavish.sh answers` relays the lifecycle as the intake's guard field.

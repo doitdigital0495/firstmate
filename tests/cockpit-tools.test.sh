@@ -726,6 +726,36 @@ cmp -s "$TMP_ROOT/truth.first" "$TRUTH" || fail 'second sync changed the truth f
 grep -q 'truth unchanged' "$TMP_ROOT/sync2.out" || fail "second sync did not report unchanged: $(cat "$TMP_ROOT/sync2.out")"
 pass 'cockpit sync: a second run changes nothing'
 
+# The verify step fails loudly on record defects, with a short ordered fix list, and an answered or resolved key never renders.
+DEFECT_PAGE="$TMP_ROOT/defect-page.html"
+printf '%s\n' '<section id="captain-door"></section><h2 id="doelen">Doelen</h2>' > "$DEFECT_PAGE"
+python3 -I "$TOOLS/goal_drive.py" --truth "$TRUTH" --page "$DEFECT_PAGE" || fail 'defect fixture did not render'
+if sync --verify-page "$DEFECT_PAGE" > "$TMP_ROOT/defects.out" 2>&1; then fail 'verify passed a world with record defects'; fi
+python3 -I - "$TMP_ROOT/defects.out" <<'PY' || fail "defect list is wrong: $(cat "$TMP_ROOT/defects.out")"
+import re, sys
+lines = [l for l in open(sys.argv[1]).read().splitlines() if l.startswith('DEFECT ')]
+kinds = [re.match(r'DEFECT \d+\. (\S+) x\d+:', l)[1] for l in lines]
+assert kinds == ['answered-not-marked', 'unrouted-decision-key', 'stale-decision-key'], kinds
+assert 'owner: captain (goal gamma)' in lines[0] and 'fix: bin/fm-goal.sh mark' in lines[0], lines[0]
+assert 'owner: home main' in lines[1] and 'plan-review-ready' in lines[1], lines[1]
+assert 'owner: task demo-asker' in lines[2] and 'resolved [key=KEY]' in lines[2], lines[2]
+PY
+jq -e '[.section1[][] | .key, .aliases[]] | any(. == "demo-old" or . == "captain-hold-demo-answered-1" or . == "demo-answered") | not' "$TRUTH" >/dev/null \
+  || fail 'an answered or resolved key was rendered'
+sync --captain-waiting > "$TMP_ROOT/waiting.out" || fail 'audit failed'
+if grep -Fq 'captain-hold-demo-answered-1' "$TMP_ROOT/waiting.out"; then fail 'a stale key was listed as missing from the cockpit'; fi
+grep -Fxq $'MISSING\tdecision\tdemo-asker/plan-review-ready' "$TMP_ROOT/waiting.out" || fail 'an unrouted key was not listed as missing'
+pass 'cockpit verify: record defects fail it with one ordered fix line per kind; answered and stale keys never render'
+# Clear the three defects through their owners' real commands; the rest of this file verifies a clean world.
+in_sync_home bash "$ROOT/bin/fm-goal.sh" mark gamma asked 'done' -- 'Owner recorded the captain answer' >/dev/null || fail 'could not mark asked'
+printf '%s\n' 'resolved [key=plan-review-ready] [at=7]: handled' 'resolved [key=captain-hold-demo-answered-1] [at=8]: answered' \
+  >> "$SYNC_HOME/state/demo-asker.status"
+sync > "$TMP_ROOT/sync3.out" 2>&1 || fail "sync after fixes failed: $(cat "$TMP_ROOT/sync3.out")"
+if jq -e '[.mismatches[] | select(.kind | IN("answered-not-marked","unrouted-decision-key","stale-decision-key"))] | length > 0' "$TRUTH" >/dev/null; then
+  fail "defects stayed after their fixes: $(jq -c .mismatches "$TRUTH")"
+fi
+cp "$TRUTH" "$TMP_ROOT/truth.first"
+
 # A shared home can contain project-tagged and owner-scoped goals, including one not yet on the page.
 printf '%s\n' 'item [id=check] [owner=miko]: New check' > "$TMP_ROOT/items-extra"
 in_sync_home bash "$ROOT/bin/fm-goal.sh" start extra --title 'Doel extra' --done-when 'demo complete' \
@@ -871,14 +901,14 @@ for label in ('Question', 'Purpose', 'Goal', 'Options', 'Recommended', 'Must (',
     assert label in door, label
 assert '1. Your decisions' in door and 'data-captain-field="type">Question<' in door, door[:400]
 dutch = ('Vraag', 'Taak', 'Waarvoor', '<b>Doel</b>', 'Geen doel', 'Jouw beslissingen', 'Stappen', 'Opties', 'Aanbevolen',
-         'ONTBREEKT', 'Vragen en taken voor jou')
+         'Vragen en taken voor jou')
 assert not [w for w in dutch if re.search(rf'(?<![\w-]){w}(?![\w-])', re.sub(r'<style.*?</style>', '', door, flags=re.S))], 'a Dutch label is still written'
 legacy = door
 for new, old in (('>Question<', '>Vraag<'), ('>Task<', '>Taak<'), ('<b>Purpose</b>', '<b>Waarvoor</b>'),
                  ('<b>Goal</b>', '<b>Doel</b>'), ('</b> No goal<', '</b> Geen doel<'), ('<b>Steps</b>', '<b>Stappen</b>'), ('<b>Options</b>', '<b>Opties</b>'),
                  ('<b>Expected result</b>', '<b>Verwacht resultaat</b>'), ('>Recommended<', '>Aanbevolen<'),
                  ('1. Your decisions', '1. Vragen en taken voor jou'), ('>Must (', '>Moet ('), ('>Can (', '>Kan ('),
-                 ('No open questions or tasks', 'Geen open vragen of taken.'), ('MISSING:', 'ONTBREEKT:')):
+                 ('No open questions or tasks', 'Geen open vragen of taken.')):
     legacy = legacy.replace(new, old)
 assert legacy != door
 Path(sys.argv[2]).write_text(page.replace(door, legacy))
@@ -914,7 +944,7 @@ elif defect in ('aggregate ring', 'goal ring'):
     at = page.index('<strong>11</strong>', start)
     page = page[:at] + page[at:].replace('<strong>11</strong>', '<strong>10</strong>', 1)
 elif defect == 'goal KPI':
-    page = page.replace('1/11 Klaar', '0/11 Klaar', 1)
+    page = page.replace('2/11 Klaar', '1/11 Klaar', 1)
 elif defect == 'open steps':
     page = page.replace('id="fm-goal-steps-gamma">', 'id="fm-goal-steps-gamma" open>', 1)
 elif defect == 'stale step count':
@@ -1051,7 +1081,8 @@ hold "$MAIN_HOME" pool-cleanup --repo firstmate
 hold "$MAIN_HOME" vendor-rerun --repo fabric_monorepo
 hold "$MAIN_HOME" miko-audit --repo .firstmate
 hold "$MAIN_HOME" pinned-call --repo firstmate
-in_home "$MAIN_HOME" bash "$ROOT/bin/fm-tasks-axi.sh" show pinned-call --json | jq -r '.body' > "$TMP_ROOT/pinned.body"
+in_home "$MAIN_HOME" bash "$ROOT/bin/fm-tasks-axi.sh" show pinned-call --full | sed -n 's/^  body: //p' | jq -r . > "$TMP_ROOT/pinned.body" \
+  || fail 'could not read the held body'
 printf 'cockpit=geris\n' >> "$TMP_ROOT/pinned.body"
 in_home "$MAIN_HOME" bash "$ROOT/bin/fm-tasks-axi.sh" update pinned-call --body-file "$TMP_ROOT/pinned.body" >/dev/null \
   || fail 'could not pin a hold to a cockpit'
@@ -1402,14 +1433,130 @@ for field in about purpose options recommendation steps expected; do
   fi
   grep -Fq "$field" "$TMP_ROOT/incomplete-goal.out" || fail "goal writer did not name $field"
 done
+# Regression (2): an incomplete card is reported with its owner, never rendered as a vague card.
 # Seed a legacy record directly in the synthetic backlog, without a production-write bypass.
 in_sync_home bash "$ROOT/bin/fm-tasks-axi.sh" add pre-layout 'Original title' --repo demo >/dev/null
 in_sync_home bash "$ROOT/bin/fm-tasks-axi.sh" hold pre-layout --kind captain --reason 'Original reason' >/dev/null
+in_sync_home bash "$ROOT/bin/fm-tasks-axi.sh" update pre-layout --body 'Captain hold set: 2026-11-01T00:00:00Z' >/dev/null
 sync > "$TMP_ROOT/legacy-card.out" || fail 'legacy sync failed'
-grep -Fq 'MISMATCH incomplete-captain-card pre-layout: MISSING: Purpose' "$TMP_ROOT/legacy-card.out" || fail 'legacy mismatch went unreported'
+grep -Fq 'MISMATCH incomplete-captain-card pre-layout: not shown, missing: Purpose, Options' "$TMP_ROOT/legacy-card.out" \
+  || fail "legacy mismatch went unreported: $(<"$TMP_ROOT/legacy-card.out")"
+jq -e '[.section1[][].key] | index("pre-layout") == null' "$TRUTH" >/dev/null || fail 'an incomplete card reached section 1'
 sync_page ''
-verify || fail "legacy markers did not pass verification: $(<"$TMP_ROOT/verify.out")"
-grep -Fq 'Original reason <span class="fm-captain-missing">MISSING: Purpose</span>' "$SYNC_PAGE" || fail 'legacy reason or marker missing'
-pass 'fixed cockpit: valid Question and Task; stale fields, broken links and misplaced/answered/duplicate cards blocked; incomplete writes refused; legacy markers visible'
+if grep -Fq 'pre-layout' "$SYNC_PAGE" || grep -Fq 'MISSING' "$SYNC_PAGE"; then fail 'an incomplete card was rendered'; fi
+if verify; then fail 'verify passed an incomplete captain card'; fi
+grep -Eq '^DEFECT 1\. incomplete-captain-card x1: .*owner: home main\. fix: complete it with bin/fm-captain-hold.sh correct-card TASK' "$TMP_ROOT/verify.out" \
+  || fail "incomplete card was not reported as an owned defect: $(<"$TMP_ROOT/verify.out")"
+pass 'incomplete card: reported by verify as a defect with its owner and fix, never rendered'
+
+# Regression (3): one command corrects a card at the hold record; the next refresh renders the corrected card.
+if in_sync_home bash "$ROOT/bin/fm-captain-hold.sh" correct-card demo-nothing --context-file "$TMP_ROOT/ctx.json" >/dev/null 2>&1; then
+  fail 'correct-card accepted a task that is not held'
+fi
+printf '%s\n' '{"schema":"fm-captain-question.v1","close":"done","about":"No purpose here."}' > "$TMP_ROOT/bad-ctx.json"
+before_body=$(in_sync_home bash "$ROOT/bin/fm-tasks-axi.sh" show pre-layout --full)
+if in_sync_home bash "$ROOT/bin/fm-captain-hold.sh" correct-card pre-layout --context-file "$TMP_ROOT/bad-ctx.json" >/dev/null 2>&1; then
+  fail 'correct-card accepted an incomplete context'
+fi
+[ "$before_body" = "$(in_sync_home bash "$ROOT/bin/fm-tasks-axi.sh" show pre-layout --full)" ] || fail 'a refused correction changed the record'
+in_sync_home bash "$ROOT/bin/fm-captain-hold.sh" correct-card pre-layout --context-file "$TMP_ROOT/ctx.json" > "$TMP_ROOT/correct.out" 2>&1 \
+  || fail "correct-card failed: $(<"$TMP_ROOT/correct.out")"
+sync > "$TMP_ROOT/legacy-card.out" || fail 'sync after the correction failed'
+jq -e '[.section1[][] | select(.key == "pre-layout")] | length == 1' "$TRUTH" >/dev/null || fail 'corrected card did not reach section 1'
+if grep -Fq 'incomplete-captain-card' "$TMP_ROOT/legacy-card.out"; then fail 'corrected card is still reported incomplete'; fi
+pass 'correct-card: a legacy card without context is completed in one command and appears at the next refresh'
+
+# Regression (1): agent work before a captain item keeps it off section 1, for goal items and for held calls alike.
+SYNC_HOME="$TMP_ROOT/actionable-home"
+mkdir -p "$SYNC_HOME/state" "$SYNC_HOME/data"
+printf '## In flight\n\n## Queued\n\n## Done\n' > "$SYNC_HOME/data/backlog.md"
+printf '%s\n' \
+  'item [id=build] [owner=main] [brief-source=demo-build]: Build the preview' \
+  'item [id=approve] [owner=captain] [class=captain] [after=build] [task=demo-approve]: Approve the preview' \
+  'item [id=plain] [owner=captain] [class=captain]: Sign the plain form' > "$TMP_ROOT/actionable-items"
+add_demo_card "$TMP_ROOT/actionable-items" approve
+add_demo_card "$TMP_ROOT/actionable-items" plain
+in_sync_home bash "$ROOT/bin/fm-goal.sh" start demo-actionable --title 'Actionable demo' --done-when 'Preview approved' \
+  --named-by 'demo' --plan plan.md --items-file "$TMP_ROOT/actionable-items" >/dev/null || fail 'could not start demo-actionable'
+captain_hold() { # captain_hold <task> <context-file>
+  in_sync_home bash "$ROOT/bin/fm-captain-hold.sh" hold "$1" --title "Call $1" --category captain-only-fact \
+    --reason "Decide $1." --context-file "$2" >/dev/null || fail "could not hold $1"
+}
+captain_hold demo-approve "$TMP_ROOT/ctx.json"
+captain_hold demo-ready "$TMP_ROOT/ctx.json"
+captain_hold demo-queued "$TMP_ROOT/ctx.json"
+in_sync_home bash "$ROOT/bin/fm-tasks-axi.sh" add demo-prereq 'Agent prerequisite' --repo demo >/dev/null || fail 'could not add the prerequisite'
+in_sync_home bash "$ROOT/bin/fm-tasks-axi.sh" block demo-queued --by demo-prereq >/dev/null || fail 'could not block the call by agent work'
+captain_cards() { jq -r '[.section1[][].key] | sort | join(",")' "$TRUTH"; }
+actionable_page="$TMP_ROOT/actionable.html"
+refresh_actionable() { # one refresh: sync, build the page from the truth, verify the built page
+  sync > "$TMP_ROOT/actionable-sync.out" 2>&1 || fail "actionable sync failed: $(<"$TMP_ROOT/actionable-sync.out")"
+  printf '%s\n' '<section id="captain-door"></section><h2 id="doelen">Doelen</h2>' > "$actionable_page"
+  python3 -I "$TOOLS/goal_drive.py" --truth "$TRUTH" --page "$actionable_page" || fail 'actionable page did not render'
+}
+refresh_actionable
+want_now='demo-actionable/plain,demo-ready'
+[ "$(captain_cards)" = "$want_now" ] || fail "agent-first items reached section 1: $(captain_cards)"
+for hidden in demo-approve demo-actionable/approve demo-queued; do
+  if grep -Fq "data-cockpit-captain=\"$hidden\"" "$actionable_page"; then fail "agent-first item rendered: $hidden"; fi
+done
+sync --verify-page "$actionable_page" > "$TMP_ROOT/actionable-verify.out" 2>&1 || fail "actionable page did not verify: $(<"$TMP_ROOT/actionable-verify.out")"
+sync --captain-waiting > "$TMP_ROOT/actionable-waiting.out" || fail 'actionable audit failed'
+if grep -Eq 'demo-approve|demo-queued|demo-actionable/approve' "$TMP_ROOT/actionable-waiting.out"; then
+  fail "the audit asks for an agent-first item on the cockpit: $(<"$TMP_ROOT/actionable-waiting.out")"
+fi
+pass 'section 1: a captain item or held call with agent work before it is not rendered, audited as missing, or counted as a defect'
+
+# Regression (4): two refreshes in a row make zero differences.
+cp "$TRUTH" "$TMP_ROOT/actionable-truth.1"; cp "$actionable_page" "$TMP_ROOT/actionable-page.1"
+refresh_actionable
+cmp -s "$TMP_ROOT/actionable-truth.1" "$TRUTH" || fail 'the second refresh changed the truth'
+cmp -s "$TMP_ROOT/actionable-page.1" "$actionable_page" || fail 'the second refresh changed the built page'
+grep -q 'truth unchanged' "$TMP_ROOT/actionable-sync.out" || fail 'the second sync did not report an unchanged truth'
+pass 'two refreshes in a row make zero differences in the truth file and the built page'
+
+# The agent work finishes: the same cards appear at the next refresh, with no hand step.
+in_sync_home bash "$ROOT/bin/fm-goal.sh" mark demo-actionable build 'done' -- 'landed via https://github.com/demo/repo/pull/7' >/dev/null || fail 'could not close build'
+in_sync_home bash "$ROOT/bin/fm-tasks-axi.sh" 'done' demo-prereq >/dev/null || fail 'could not finish the prerequisite'
+refresh_actionable
+[ "$(captain_cards)" = 'demo-actionable/plain,demo-approve,demo-queued,demo-ready' ] \
+  || fail "cards did not appear after the agent work finished: $(captain_cards)"
+pass 'section 1: the cards of finished agent work appear at the next refresh'
+
+# Regression (3): a corrected hold context changes the rendered card at the next refresh.
+python3 -I - "$TMP_ROOT/ctx.json" "$TMP_ROOT/ctx-fixed.json" <<'PY'
+import json, sys
+card = json.load(open(sys.argv[1]))
+card['question'] = 'Which shade of green?'
+card['options'] = [{'value': 'mint', 'label': 'Mint', 'detail': 'The page turns mint green.'},
+                   {'value': 'pine', 'label': 'Pine', 'detail': 'The page turns pine green.'}]
+card['recommendation'] = 'mint'
+json.dump(card, open(sys.argv[2], 'w'))
+PY
+jq -e '[.section1[][] | select(.key == "demo-ready") | .question] == ["Which colour? Check the result on the demo."]' "$TRUTH" >/dev/null || fail 'the wrong card text is not on the page yet'
+ready_card() { # the rendered text of the demo-ready card
+  python3 -I - "$actionable_page" <<'PY'
+import re, sys
+print(re.search(r'<article data-cockpit-captain="demo-ready".*?</article>', open(sys.argv[1]).read(), re.S)[0])
+PY
+}
+ready_card | grep -Fq 'Which colour?' || fail 'the wrong card text is not on the page'
+started=$(date +%s%N)
+in_sync_home bash "$ROOT/bin/fm-captain-hold.sh" correct-card demo-ready --context-file "$TMP_ROOT/ctx-fixed.json" > "$TMP_ROOT/correct2.out" 2>&1 \
+  || fail "correct-card failed: $(<"$TMP_ROOT/correct2.out")"
+refresh_actionable
+elapsed_ms=$(( ($(date +%s%N) - started) / 1000000 ))
+ready_card | grep -Fq 'Which shade of green?' || fail 'the corrected text did not reach the page'
+if ready_card | grep -Fq 'Which colour?'; then fail 'the old text is still on the card'; fi
+ready_card | grep -Fq 'The page turns pine green.' || fail 'the corrected options did not reach the page'
+sync --verify-page "$actionable_page" > "$TMP_ROOT/actionable-verify.out" 2>&1 || fail "corrected page did not verify: $(<"$TMP_ROOT/actionable-verify.out")"
+printf 'corrected hold context to corrected card (one command and one refresh, synthetic fixture): %s ms\n' "$elapsed_ms"
+in_sync_home bash "$ROOT/bin/fm-captain-hold.sh" correct-card demo-ready --context-file "$TMP_ROOT/ctx-fixed.json" 2>&1 | grep -Fq 'unchanged' \
+  || fail 'repeating the same correction was not a no-op'
+cp "$TRUTH" "$TMP_ROOT/actionable-truth.2"; cp "$actionable_page" "$TMP_ROOT/actionable-page.2"
+refresh_actionable
+cmp -s "$TMP_ROOT/actionable-truth.2" "$TRUTH" || fail 'a refresh after the correction changed the truth'
+cmp -s "$TMP_ROOT/actionable-page.2" "$actionable_page" || fail 'a refresh after the correction changed the page'
+pass 'correct-card: a corrected hold context changes the rendered card at the next refresh, with no hop through another worker'
 
 echo "all cockpit-tools tests passed"

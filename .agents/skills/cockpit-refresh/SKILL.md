@@ -26,10 +26,10 @@ The order is fixed:
    Item statuses come from `goals[]`, never from the raw goal marks.
    Leave the captain cards to the shared renderer, never to host markup or memory.
 4. Run the shared drive pass with that same truth file, not a second goal export; it builds the fixed first section and the goal views.
-5. Verify the scratch page with `cockpit-sync.sh --verify-page`, which rejects stale goal views and violations of the fixed first-section contract.
+5. Verify the scratch page with `cockpit-sync.sh --verify-page`, which rejects stale goal views and violations of the fixed first-section contract, and fails with a short ordered `DEFECT` list while a record defect stands.
 6. Publish only when step 5 reports no problem.
    Otherwise keep the old page and mark it with `--banner-only`.
-7. Route the findings: report every `MISMATCH` line to the owner of the record.
+7. Route the findings: give every `DEFECT` line to its named owner, who runs the fix it names, and report every other `MISMATCH` line to the owner of the record.
 
 A page host may add its own sources and layout between steps 3 and 4, but may not drop, reorder, or soften a step.
 
@@ -43,6 +43,10 @@ A page host may add its own sources and layout between steps 3 and 4, but may no
 - Every active worker is on the board.
 - A coloured status never carries text saying it is not happening now, and nothing shows as running while something before it is still open.
 - Section 1 comes before all other page content and contains only the captain's open Question and Task cards, in `must`, `can`, `later` order.
+- Section 1 is built from one test, "can the captain act now".
+  A card is rendered only when it is complete (an action, exact ordered steps or options, the expected result or effect, what it unblocks) and no agent work stands before it.
+  An item with agent work first is agent work for the goal pusher and is not on his page; an incomplete card is a defect with an owner and is never rendered as a vague card.
+  `tools/cockpit/cockpit-sync.py` computes this; never sort cards into a bucket by hand.
 - Do not copy a card elsewhere, omit a later item, or keep one after it is answered.
 - Work that belongs to no cockpit appears only on the page whose scope also names `main`, labelled "Overige projecten" inside the applicable priority bucket.
 - Supply all fields at record creation; `bin/fm-captain-hold.sh --help` and `bin/fm-goal.sh --help` own the input formats.
@@ -53,21 +57,26 @@ A page host may add its own sources and layout between steps 3 and 4, but may no
 - Until the captain says Miko goes live for customers, security repairs run alongside and block nothing.
 - The hourly firstmate timer and the captain's refresh button run the same pass.
 
-## Mismatches
+## Mismatches and defects
 
-A mismatch is a finding, not a page failure.
-An `unrouted-decision-key` line is an open worker or secondmate question that is not on the captain's list: firstmate holds it through `captain-hold-lifecycle` when it is his, or answers and resolves it.
-The page shows the verified status; the goal record stays the record owner's to mark through `bin/fm-goal.sh` (see `drive-goal`).
-A `stale-decision-key` line means a status log still holds a key whose question is already answered: its writer appends the `resolved` line.
-Use `cockpit-sync.sh --captain-waiting` to follow up on missing cockpit entries; route a real question not covered by a goal step through `captain-hold-lifecycle`, never by typing it into the page.
-An `incomplete-captain-card` finding leaves the existing card visible with an explicit `MISSING` marker; the record owner adds the missing information rather than making it up in the page.
+Five mismatch kinds are defects, and `--verify-page` fails on them with one ordered line each: the count, the owner, the first keys and the one fix.
+Do not rebuild a page around them and never type a card into the page; the owner fixes the record and the next refresh shows the result.
+- `incomplete-captain-card`: the card lacks a required field and is not shown.
+  Correct it at the source with `bin/fm-captain-hold.sh correct-card TASK --context-file FILE` (the context is validated like a new hold, the old one is kept as history); the corrected card appears at the next refresh, with no hop through a mate.
+  A goal item's card is corrected through `bin/fm-goal.sh edit`.
+- `unrouted-decision-key`: an open worker question is not on the captain's list; firstmate holds it through `captain-hold-lifecycle` when it is his, or answers and resolves it.
+- `stale-decision-key`: a status log still holds a key whose question is already answered; its writer appends the `resolved` line.
+- `answered-not-marked` and `captain-wait-not-captain-class`: the goal owner marks or reclassifies the item through `bin/fm-goal.sh` (see `drive-goal`).
+Other mismatches are findings, not failures; the page shows the verified status and the goal record stays the record owner's to mark.
+`cockpit-sync.sh --captain-waiting` lists only entries the cockpit really lacks; a hold with agent work before it and a stale key are not on that list.
+A real question not covered by a goal step goes through `captain-hold-lifecycle`, never into the page.
 
 ## Improving the package
 
 When a refresh missed something or showed something stale:
 
 1. Reproduce it as a case in `tests/cockpit-tools.test.sh` on the synthetic goal home and page, and see it fail.
-2. Add the check in `tools/cockpit/cockpit-sync.py`: a flag in `verify_item` for item truth, a source or rule in `captain_list` for the decisions section, or a rule in `verify_page` for the built page.
+2. Add the check in `tools/cockpit/cockpit-sync.py`: a flag in `verify_item` for item truth, a source or rule in `captain_list` for the decisions section, an entry in `DEFECTS` when the miss needs an owner's fix, or a rule in `verify_page` for the built page.
 3. Update the script's `--help` when a field, flag, or page rule changes, and this skill only when a rule or the step order changes.
 4. Run `bin/fm-lint.sh` and the cockpit test, then ship it as an ordinary firstmate change.
 
