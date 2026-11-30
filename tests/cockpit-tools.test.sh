@@ -840,7 +840,8 @@ import sys
 page = Path(sys.argv[1]).read_text()
 assert page.count('The demo needs one colour.') == 1
 assert page.count('The page turns blue.') == page.count('The page turns green.') == 1
-assert 'Which colour?' not in page and '<b>ID</b>' not in page and 'Old Blue copy' not in page
+assert page.count('Which colour? Check the result on the demo.') == 1
+assert '<b>ID</b>' not in page and 'Old Blue copy' not in page
 assert 'id="answer-colour" data-lavish-question="demo-colour" onsubmit="return mikoSend(event, &quot;demo-colour&quot;)"' in page
 assert '<label><input type="radio" name="a" value="blue"> <b>Blue</b>' in page
 assert '<label><input type="radio" name="a" value="green"> <b>Green</b>' in page
@@ -1237,9 +1238,10 @@ printf '%s\n' \
   'item [id=by-after] [owner=captain] [class=captain] [after=ready,build]: Test the preview' \
   'item [id=by-captain-item] [owner=captain] [class=captain] [after=ready]: Review after reading' \
   'item [id=by-captain-key] [owner=captain] [class=captain]: Give feedback' > "$TMP_ROOT/agent-gates-items"
-for id in ready by-item by-external by-after by-captain-item by-captain-key; do
+for id in ready by-item by-external by-after by-captain-item; do
   add_demo_card "$TMP_ROOT/agent-gates-items" "$id"
 done
+printf 'captain-card by-captain-key %s\n' '{"about":"The demo form is ready to sign.","purpose":"We can finish after you confirm it.","question":"Approve <demo> & sign?","options":[{"value":"yes","label":"Approve","detail":"Sign the demo form now."},{"value":"no","label":"Decline","detail":"Leave the form unsigned."}],"recommendation":"yes"}' >> "$TMP_ROOT/agent-gates-items"
 agent_gate() { in_sync_home bash "$ROOT/bin/fm-goal.sh" "$@"; }
 agent_gate start demo-gates --title 'Preview review' --done-when 'Preview verified' \
   --named-by 'verify preview' --plan plan.md --items-file "$TMP_ROOT/agent-gates-items" >/dev/null || fail 'could not start demo-gates'
@@ -1262,6 +1264,18 @@ done
 for id in ready by-captain-item by-captain-key; do
   grep -Fq "data-cockpit-captain=\"demo-gates/$id\"" "$GATES_PAGE" || fail "captain-ready card missing: $id"
 done
+python3 -I - "$GATES_PAGE" <<'PY' || fail 'goal captain card did not show its escaped question with options and recommendation'
+from pathlib import Path
+import re
+import sys
+page = Path(sys.argv[1]).read_text()
+card = re.search(r'<article data-cockpit-captain="demo-gates/by-captain-key"[^>]*>(.*?)</article>', page, re.S)
+assert card, 'missing goal captain card'
+assert card[1].count('Approve &lt;demo&gt; &amp; sign?') == 1, card[1]
+assert 'Sign the demo form now.' in card[1] and 'Leave the form unsigned.' in card[1], card[1]
+assert 'Recommended' in card[1], card[1]
+PY
+pass 'cockpit goal captain card: escaped question, options and recommendation are visible'
 check_later_labels() {
   python3 -I - "$GATES_PAGE" "$1" <<'PY'
 from pathlib import Path
@@ -1324,8 +1338,8 @@ pass 'cockpit section 1: a captain item deferred to a future date hides until it
 # Fixed layout: exercise the public writer, renderer and verifier, not their source.
 layout_red=0
 layout_fail() { printf 'fixed layout regression: %s\n' "$*" >&2; layout_red=1; }
-for defect in first outside type title visible-id context goal broken-goal options recommendation steps result duplicate answered priority noncaptain missing-later; do
-  python3 -I - "$TMP_ROOT/complete.html" "$TMP_ROOT/fixed-$defect.html" "$defect" <<'PY'
+for defect in first outside type title visible-id context question goal broken-goal options recommendation steps result duplicate answered priority noncaptain missing-later; do
+  python3 -I - "$TMP_ROOT/complete.html" "$TMP_ROOT/fixed-$defect.html" "$defect" <<'PY' || fail "could not build fixed-layout defect: $defect"
 from pathlib import Path
 import re
 import sys
