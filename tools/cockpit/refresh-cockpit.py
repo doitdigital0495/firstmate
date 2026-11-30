@@ -448,8 +448,13 @@ def refresh(truth_path):
     s=render_captain_steps(render_truth(s,truth['goals'],truth.get('budget_lines')),truth)
     staged=os.path.join(TMP,'verify.html')
     with open(staged,'w',encoding='utf-8') as f: f.write(s)
-    if sync(['--verify-page',staged,'--out',truth_path]):
-        raise ValueError('built cockpit did not pass verification')
+    verified=subprocess.run([sys.executable,'-I',os.path.join(BIN,'cockpit-sync.py'),'--verify-page',staged,'--out',truth_path],capture_output=True,text=True)
+    print(verified.stdout,end='')
+    if verified.returncode:
+        # name the card and the fix: the banner and the log carry the DEFECT lines, not only "did not pass"
+        why=[re.sub(r'^DEFECT \d+\. ','',l) for l in verified.stdout.splitlines() if l.startswith('DEFECT ')]
+        why=[re.sub(r': [^:]*?\. keys: ',': keys: ',l,count=1) for l in why]
+        raise ValueError('built cockpit did not pass verification, the old page is kept'+(': '+' | '.join(why) if why else ''))
     # status audit: a coloured box whose own status text says it is not happening now
     audit=[]
     for m in re.finditer(r'<g data-id="([^"]+)" data-tip="([^"]*)"[^>]*>(.*?)</g>',s,re.S):

@@ -45,6 +45,7 @@ A page host may add its own sources and layout between steps 3 and 4, but may no
 - Section 1 comes before all other page content and contains only the captain's open Question and Task cards, in `must`, `can`, `later` order.
 - Section 1 is built from one test, "can the captain act now".
   A card is rendered only when it is complete (an action, exact ordered steps or options, the expected result or effect, what it unblocks) and no agent work stands before it.
+  A Task step is exact only when a person who knows nothing could do it without guessing; the STEP STANDARD in `bin/fm-captain-hold.sh --help` owns what that means, and a vague step makes the card a defect.
   An item with agent work first is agent work for the goal pusher and is not on his page; an incomplete card is a defect with an owner and is never rendered as a vague card.
   `tools/cockpit/cockpit-sync.py` computes this; never sort cards into a bucket by hand.
 - Do not copy a card elsewhere, omit a later item, or keep one after it is answered.
@@ -61,7 +62,7 @@ A page host may add its own sources and layout between steps 3 and 4, but may no
 
 Five mismatch kinds are defects, and `--verify-page` fails on them with one ordered line each: the count, the owner, the first keys and the one fix.
 Do not rebuild a page around them and never type a card into the page; the owner fixes the record and the next refresh shows the result.
-- `incomplete-captain-card`: the card lacks a required field and is not shown.
+- `incomplete-captain-card`: the card lacks a required field, or a step lacks a part named as "Step N lacks (a) ... (e)", and it is not shown.
   Correct it at the source with `bin/fm-captain-hold.sh correct-card TASK --context-file FILE` (the context is validated like a new hold, the old one is kept as history); the corrected card appears at the next refresh, with no hop through a mate.
   A goal item's card is corrected through `bin/fm-goal.sh edit`.
 - `unrouted-decision-key`: an open worker question is not on the captain's list; firstmate holds it through `captain-hold-lifecycle` when it is his, or answers and resolves it.

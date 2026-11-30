@@ -6152,6 +6152,57 @@ test_correct_card_replaces_the_active_context_in_place() {
   ) || exit 1
 }
 
+# A Task step is exact or refused: the same rule as the cockpit, named by step number and missing part.
+test_task_steps_must_be_exact_for_a_person_who_knows_nothing() {
+  (
+    local home out step
+    home=$(make_home exact-steps)
+    task_context() {  # <step>
+      printf '{"schema":"fm-captain-question.v1","close":"done",%s,"action":true,"steps":[%s],"expected":"The page shows the heading \\"Betaling opgeslagen\\"."}\n' \
+        "$PLAIN" "$(jq -Rn --arg s "$1" '$s')" > "$home/context.json"
+    }
+    hold_task() {
+      FM_CAPTAIN_HOLD_NOW=2026-07-20T12:00:00Z run_captain "$home" hold "$1" --title "Check the settings" \
+        --category captain-only-fact --reason "Only you can check" --repo sample --context-file "$home/context.json" 2>&1
+    }
+    # Vague steps are refused on write, each naming its step number and the missing parts.
+    while IFS='|' read -r step expect; do
+      task_context "$step"
+      if out=$(hold_task sample-vague); then fail "a vague step was accepted: $step"; fi
+      assert_contains "$out" "$expect" "the refusal did not name the missing part for: $step"
+      if run_captain "$home" open sample-vague >/dev/null 2>&1; then fail "a refused vague step created a call"; fi
+    done <<'CASES'
+Open the settings page and check that it works.|Step 1 lacks (a) full https:// URL
+Log in and verify.|(b) account to sign in as
+Open https://demo.example.ts.net/pay signed in as the Demo admin and click Save. You should see "Saved".|(c) quoted label of each control
+Open https://demo.example.ts.net/pay signed in as the Demo admin and enter the merchant in "Merchant ID". You should see "Saved".|(d) quoted text to enter
+Open https://demo.example.ts.net/pay signed in as the Demo admin and click "Save".|(e) quoted result to see
+Open http://localhost:3000/pay signed in as the Demo admin and click "Save". You should see "Saved".|(a) full https:// URL
+Open https://demo.example.ts.net/pay signed in as the Demo admin with password: hunter2 and click "Save". You should see "Saved".|(b) account to sign in as
+CASES
+    # An exact step is held, and a vague card already stored is corrected by one command.
+    step='Open https://demo.example.ts.net/pay signed in as the Demo admin, click "Instellingen", then "Betalingen"; in the field "Merchant ID" enter "test-123" and click "Opslaan". You should see the heading "Betaling opgeslagen".'
+    task_context "$step"
+    out=$(hold_task sample-exact) || fail "an exact step was refused: $out"
+    printf '{"schema":"fm-captain-question.v1","close":"done",%s,"action":true,"steps":["Go to settings."],"expected":"It works."}\n' "$PLAIN" > "$home/stored.json"
+    {
+      printf '## In flight\n\n## Queued\n- [ ] sample-old - Old card (repo: sample) (hold: choose) (hold-kind: captain)\n'
+      printf '  Captain hold set: 2026-07-14T12:00:00Z\n  Captain question context: %s\n\n## Done\n' \
+        "$(jq -cS '. + {lifecycle:"2026-07-14T12:00:00Z#0"}' "$home/stored.json")"
+    } >> "$home/data/backlog.md"
+    run_captain "$home" open sample-old >/dev/null || fail "the stored vague card is not an open call"
+    cp "$home/data/backlog.md" "$home/before"
+    task_context 'Open the page and click Save.'
+    if out=$(run_captain "$home" correct-card sample-old --context-file "$home/context.json" 2>&1); then fail "correct-card kept a vague step"; fi
+    assert_contains "$out" 'Step 1 lacks (a)' "correct-card did not name the vague step"
+    cmp "$home/before" "$home/data/backlog.md" || fail "a refused correction changed the backlog"
+    task_context "$step"
+    out=$(run_captain "$home" correct-card sample-old --context-file "$home/context.json" 2>&1) || fail "correct-card refused an exact step: $out"
+    assert_contains "$(tasks_in "$home" show sample-old --full)" 'Merchant ID' "the exact step is not on the record"
+    pass "a Task step must name URL, account, quoted labels, quoted entry and quoted result; hold and correct-card refuse a vague step by part and accept an exact one"
+  ) || exit 1
+}
+
 test_stop_clock_ends_the_default_for_this_lifecycle() {
   (
     local home out show
@@ -6254,6 +6305,7 @@ test_hour_default_comes_due_on_the_minute_and_is_labelled
 test_hour_default_refusals_and_effect_check
 test_stop_clock_ends_the_default_for_this_lifecycle
 test_correct_card_replaces_the_active_context_in_place
+test_task_steps_must_be_exact_for_a_person_who_knows_nothing
 test_active_call_may_gain_but_not_change_a_deadline_default
 test_structured_context_keeps_origin_and_encoded_reason
 test_reholding_expired_context_preserves_history_not_authority

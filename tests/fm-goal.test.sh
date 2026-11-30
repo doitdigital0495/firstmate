@@ -58,7 +58,7 @@ test_start() {
   expect_rc 0 goal exists I1
   assert_equals I1 "$(goal active)" 'active id'
   assert_grep 'version: 5' "$H/state/goals/I1.goal" 'captain card selects the new record version'
-  goal export I1 | jq -e 'any(.goals[0].items[]; .id == "c" and .captain_card.expected == "The sample is visible.")' >/dev/null \
+  goal export I1 | jq -e 'any(.goals[0].items[]; .id == "c" and .captain_card.expected == "The page shows the heading \"Sample\".")' >/dev/null \
     || fail 'captain card did not round-trip through goal export'
   assert_grep 'named_by: finish I1' "$H/state/goals/I1.goal" 'captain words'
   assert_contains "$(project)" 'item a owner=terp class=drive state=open' 'valid projection'
@@ -751,7 +751,7 @@ test_report_only_check() {
   if [ -n "$classified" ]; then
     printf '## In flight\n\n## Queued\n\n## Done\n' > "$H/data/backlog.md"
     local hold="$ROOT/bin/fm-captain-hold.sh"
-    printf '%s\n' '{"schema":"fm-captain-question.v1","close":"done","action":true,"about":"The demo is ready for a personal test.","purpose":"The crew can use the result to continue.","steps":["Demo > Check: open the demo."],"expected":"The demo opens."}' > "$H/personal-context"
+    printf '%s\n' '{"schema":"fm-captain-question.v1","close":"done","action":true,"about":"The demo is ready for a personal test.","purpose":"The crew can use the result to continue.","steps":["Open https://demo.example.ts.net/check signed in as the Demo admin and click \"Open demo\". You should see the heading \"Demo\"."],"expected":"The page shows the heading \"Demo\"."}' > "$H/personal-context"
     FM_HOME="$H" FM_ROOT_OVERRIDE="$H" FM_STATE_OVERRIDE="$H/state" FM_DATA_OVERRIDE="$H/data" \
       bash "$hold" hold personal-test --title 'Run personal test' --category captain-only-fact --reason 'Captain runs own test' --context-file "$H/personal-context" >/dev/null
     printf 'My personal test passed.\n' > "$H/personal-result"

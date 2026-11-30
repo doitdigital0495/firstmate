@@ -204,7 +204,7 @@ pass "refresh-cockpit: COCKPIT_OUT leaves the installed page alone and is repeat
 
 # ---- existing Doelen cards get one keyed switch each, and round-trip through the real answer reader ----
 add_demo_card() { # <items-file> <item-id>
-  printf 'captain-card %s %s\n' "$2" '{"action":true,"about":"The demo form is ready to check.","purpose":"We can finish after you confirm it.","steps":["Demo > Forms: open the preview."],"expected":"The form displays a confirmation."}' >> "$1"
+  printf 'captain-card %s %s\n' "$2" '{"action":true,"about":"The demo form is ready to check.","purpose":"We can finish after you confirm it.","steps":["Open https://demo.example.ts.net/forms signed in as the Demo admin and click \"Preview\". You should see the heading \"Form preview\"."],"expected":"The page shows the heading \"Form preview\"."}' >> "$1"
 }
 GOAL_HOME="$TMP_ROOT/goals-home"
 mkdir -p "$GOAL_HOME/state" "$GOAL_HOME/data"
@@ -1023,7 +1023,7 @@ scoped="$TMP_ROOT/overige.html"
 printf '%s\n' '<section id="captain-door"></section><section id="overige-projecten"><h2>Overige projecten</h2></section><h2 id="doelen">Doelen</h2>' > "$scoped"
 python3 -I "$TOOLS/goal_drive.py" --truth "$TMP_ROOT/overige.json" --page "$scoped" || fail 'other project render failed'
 sync --verify-page "$scoped" --out "$TMP_ROOT/overige.json" || fail 'other project card is not in the correct section'
-grep -Fq '<ol><li>Demo &gt; Forms: open the preview.</li></ol>' "$scoped" \
+grep -Fq '<ol><li>Open <a href="https://demo.example.ts.net/forms">https://demo.example.ts.net/forms</a> signed in as the Demo admin and click &quot;Preview&quot;. You should see the heading &quot;Form preview&quot;.</li></ol>' "$scoped" \
   || fail 'other project did not use the exact ordered steps'
 grep -Fq '<a href="#doel-demo">Demo</a>' "$scoped" || fail 'other project goal did not get a same-page link'
 jq '(.section1.can[] | select(.key == "demo/check")) as $entry
@@ -1201,7 +1201,7 @@ add_demo_card "$TMP_ROOT/action-items" check
 in_sync_home bash "$ROOT/bin/fm-goal.sh" start demo-action --title 'Demo check' --done-when 'Demo verified' \
   --named-by 'verify Demo' --plan plan.md --items-file "$TMP_ROOT/action-items" >/dev/null
 cat > "$TMP_ROOT/action-context.json" <<'JSON'
-{"schema":"fm-captain-question.v1","close":"done","action":true,"about":"Go to Organisation in the Demo site.","question":"1. Sign in with your own login.\n2. Open Organisation.\n3. Check each of the four tabs.\nReport the failing tab or say all four work.","steps":["Demo > Sign in: use your own login.","Demo > Organisation: check all four tabs."],"expected":"All four tabs open; report any tab that fails.","purpose":"Triage waits for your result and the release cannot land yet. Packaging and release notes continue."}
+{"schema":"fm-captain-question.v1","close":"done","action":true,"about":"Go to Organisation in the Demo site.","question":"1. Sign in with your own login.\n2. Open Organisation.\n3. Check each of the four tabs.\nReport the failing tab or say all four work.","steps":["Open https://demo.example.ts.net/ signed in as the Demo admin (your own login) and click \"Sign in\". You should see the heading \"Welcome\".","Open https://demo.example.ts.net/organisation signed in as the Demo admin and click the tabs \"General\", \"People\", \"Billing\" and \"Audit\". You should see the heading \"Organisation\" on every tab."],"expected":"Every tab shows the heading \"Organisation\"; report any tab that fails.","purpose":"Triage waits for your result and the release cannot land yet. Packaging and release notes continue."}
 JSON
 hold_action() {
   in_sync_home bash "$ROOT/bin/fm-captain-hold.sh" hold demo-personal --title 'Check the four Demo tabs' \
@@ -1242,7 +1242,7 @@ printf '%s\n' '<section id="captain-door"><form data-lavish-question="demo-perso
 python3 -I "$TOOLS/goal_drive.py" --truth "$TRUTH" --page "$ACTION_PAGE" || fail 'personal action card did not render'
 grep -Fq 'Triage waits for your result and the release cannot land yet. Packaging and release notes continue.' "$ACTION_PAGE" \
   || fail 'personal action card did not say what waits and what continues'
-grep -Fq 'All four tabs open; report any tab that fails.' "$ACTION_PAGE" \
+grep -Fq 'report any tab that fails.' "$ACTION_PAGE" \
   || fail 'personal action card did not show what to report'
 [ "$(grep -o 'data-cockpit-captain="demo-personal"' "$ACTION_PAGE" | wc -l)" -eq 1 ] || fail 'personal action duplicated the keyed form'
 printf 'demo-action/check\tall four work\tDemo tab check\n' \
@@ -1465,6 +1465,84 @@ sync > "$TMP_ROOT/legacy-card.out" || fail 'sync after the correction failed'
 jq -e '[.section1[][] | select(.key == "pre-layout")] | length == 1' "$TRUTH" >/dev/null || fail 'corrected card did not reach section 1'
 if grep -Fq 'incomplete-captain-card' "$TMP_ROOT/legacy-card.out"; then fail 'corrected card is still reported incomplete'; fi
 pass 'correct-card: a legacy card without context is completed in one command and appears at the next refresh'
+
+# Regression (5): a vague Task step is a defect that names the step and the missing part, never a vague card;
+# the writers refuse it; one correct-card with an exact step shows the card at the next refresh; a second refresh is a no-op.
+good_step='Open https://demo.example.ts.net/forms signed in as the Demo admin, click "Instellingen", then "Betalingen"; in the field "Merchant ID" enter "test-123" and click "Opslaan". You should see the heading "Betaling opgeslagen".'
+step_ctx() { # step_ctx <step> <file>: the personal-action context with this one step
+  jq --arg step "$1" '.steps = [$step] | .expected = "The page shows the heading \"Betaling opgeslagen\"."' "$TMP_ROOT/action-context.json" > "$2"
+}
+step_ctx 'Go to settings and check that it works.' "$TMP_ROOT/vague-step.json"
+step_ctx "$good_step" "$TMP_ROOT/exact-step.json"
+# The writers refuse the vague step before any row exists, and say which parts are missing.
+if in_sync_home bash "$ROOT/bin/fm-captain-hold.sh" hold vague-step --title 'Vague step card' --category captain-only-fact \
+  --reason 'Needs your settings check.' --context-file "$TMP_ROOT/vague-step.json" > "$TMP_ROOT/vague-hold.out" 2>&1; then
+  fail 'hold accepted a vague step'
+fi
+for part in 'Step 1 lacks (a) full https:// URL' '(b) account to sign in as' '(c) quoted label' '(e) quoted result to see'; do
+  grep -Fq "$part" "$TMP_ROOT/vague-hold.out" || fail "hold refusal did not name '$part': $(<"$TMP_ROOT/vague-hold.out")"
+done
+if in_sync_home bash "$ROOT/bin/fm-tasks-axi.sh" show vague-step >/dev/null 2>&1; then fail 'refused vague hold created a row'; fi
+# A card stored before the rule (seeded straight into the synthetic backlog) reaches the cockpit as a defect.
+in_sync_home bash "$ROOT/bin/fm-tasks-axi.sh" add vague-step 'Vague step card' --repo demo >/dev/null
+in_sync_home bash "$ROOT/bin/fm-tasks-axi.sh" hold vague-step --kind captain --reason 'Needs your settings check.' >/dev/null
+printf 'Captain hold set: 2026-11-01T00:00:00Z\nCaptain question context: %s\n' \
+  "$(jq -cS '. + {lifecycle:"2026-11-01T00:00:00Z#0"}' "$TMP_ROOT/vague-step.json")" > "$TMP_ROOT/vague-body"
+in_sync_home bash "$ROOT/bin/fm-tasks-axi.sh" update vague-step --body-file "$TMP_ROOT/vague-body" >/dev/null || fail 'could not seed the vague card'
+sync > "$TMP_ROOT/vague-sync.out" || fail 'sync with a vague step failed'
+grep -Eq '^MISMATCH incomplete-captain-card vague-step: not shown, missing: Step 1 lacks \(a\) .*\(b\) .*\(c\) .*\(e\) ' "$TMP_ROOT/vague-sync.out" \
+  || fail "the vague step did not name its missing parts: $(<"$TMP_ROOT/vague-sync.out")"
+jq -e '[.section1[][].key] | index("vague-step") == null' "$TRUTH" >/dev/null || fail 'a vague step reached section 1'
+sync_page ''
+if grep -Fq 'vague-step' "$SYNC_PAGE" || grep -Fq 'check that it works' "$SYNC_PAGE"; then fail 'a vague step was rendered'; fi
+if verify; then fail 'verify passed a vague step'; fi
+grep -Eq '^DEFECT [0-9]+\. incomplete-captain-card x[0-9]+: .*keys: .*vague-step \(not shown, missing: Step 1 lacks \(a\)' "$TMP_ROOT/verify.out" \
+  || fail "the defect line did not name the card and the step: $(<"$TMP_ROOT/verify.out")"
+# correct-card refuses a step that is still vague and names the one part still missing.
+step_ctx 'Open https://demo.example.ts.net/forms and click "Instellingen". You should see the heading "Betalingen".' "$TMP_ROOT/part-step.json"
+if in_sync_home bash "$ROOT/bin/fm-captain-hold.sh" correct-card vague-step --context-file "$TMP_ROOT/part-step.json" > "$TMP_ROOT/part.out" 2>&1; then
+  fail 'correct-card accepted a step without an account'
+fi
+grep -Fq 'Step 1 lacks (b) account to sign in as' "$TMP_ROOT/part.out" || fail "the half-fixed step named the wrong part: $(<"$TMP_ROOT/part.out")"
+if grep -Fq '(a)' "$TMP_ROOT/part.out"; then fail 'the half-fixed step named a part it already has'; fi
+# One correct-card with an exact step; the card renders at the next refresh, which verifies clean.
+in_sync_home bash "$ROOT/bin/fm-captain-hold.sh" correct-card vague-step --context-file "$TMP_ROOT/exact-step.json" > "$TMP_ROOT/exact.out" 2>&1 \
+  || fail "correct-card refused an exact step: $(<"$TMP_ROOT/exact.out")"
+sync > "$TMP_ROOT/vague-sync.out" || fail 'sync after the exact step failed'
+if grep -Fq 'incomplete-captain-card vague-step' "$TMP_ROOT/vague-sync.out"; then fail 'the exact step is still reported incomplete'; fi
+jq -e '[.section1[][].key] | index("vague-step") != null' "$TRUTH" >/dev/null || fail 'the exact step did not reach section 1'
+sync_page ''
+grep -Fq '&quot;Merchant ID&quot; enter &quot;test-123&quot;' "$SYNC_PAGE" || fail 'the exact step was not rendered in full'
+verify > /dev/null || true
+if grep -Fq 'vague-step' "$TMP_ROOT/verify.out"; then fail "the corrected card is still a problem: $(<"$TMP_ROOT/verify.out")"; fi
+# Two refreshes in a row make zero differences.
+cp "$TRUTH" "$TMP_ROOT/vague-truth.1"; cp "$SYNC_PAGE" "$TMP_ROOT/vague-page.1"
+sync > "$TMP_ROOT/vague-sync.out" || fail 'the second sync failed'
+sync_page ''
+cmp -s "$TMP_ROOT/vague-truth.1" "$TRUTH" || fail 'the second refresh changed the truth'
+cmp -s "$TMP_ROOT/vague-page.1" "$SYNC_PAGE" || fail 'the second refresh changed the page'
+pass 'exact steps: a vague step is refused at write, a defect naming step and part at refresh, and shown after one correct-card; two refreshes make zero diff'
+
+# Regression (6): the first live refresh that meets a rejected card keeps the old page, and its banner and log
+# name the card, the step, the missing part and the fix.
+FAIL_HOME="$TMP_ROOT/fail-home"; FAIL_DATA="$TMP_ROOT/fail-data"
+mkdir -p "$FAIL_HOME/state" "$FAIL_HOME/data"
+printf '## In flight\n\n## Queued\n\n## Done\n' > "$FAIL_HOME/data/backlog.md"
+cp -r "$DATA" "$FAIL_DATA"
+env FM_HOME="$FAIL_HOME" bash "$ROOT/bin/fm-tasks-axi.sh" add vague-live 'Vague live card' --repo miko >/dev/null
+env FM_HOME="$FAIL_HOME" bash "$ROOT/bin/fm-tasks-axi.sh" hold vague-live --kind captain --reason 'Needs your settings check.' >/dev/null
+printf 'Captain hold set: 2026-11-01T00:00:00Z\nCaptain question context: %s\n' \
+  "$(jq -cS '. + {lifecycle:"2026-11-01T00:00:00Z#0"}' "$TMP_ROOT/vague-step.json")" > "$TMP_ROOT/vague-live-body"
+env FM_HOME="$FAIL_HOME" bash "$ROOT/bin/fm-tasks-axi.sh" update vague-live --body-file "$TMP_ROOT/vague-live-body" >/dev/null || fail 'could not seed the live vague card'
+if run_refresh COCKPIT_GOAL_HOME="$FAIL_HOME" COCKPIT_DATA_DIR="$FAIL_DATA" COCKPIT_CREW_STATE_BIN="$SYNC_BIN/crew-state" \
+  > "$TMP_ROOT/live-fail.out" 2>&1; then fail 'a refresh published a page with a rejected card'; fi
+grep -Fq 'built cockpit did not pass verification, the old page is kept: incomplete-captain-card x1: keys: vague-live (not shown, missing: Step 1 lacks (a)' "$TMP_ROOT/live-fail.out" \
+  || fail "the refresh failure did not name the card and the step: $(tail -5 "$TMP_ROOT/live-fail.out")"
+grep -Fq 'fix: complete it with bin/fm-captain-hold.sh correct-card TASK --context-file FILE' "$TMP_ROOT/live-fail.out" || fail 'the refresh failure did not name the fix'
+grep -Fq 'fm-cockpit-sync' "$FAIL_DATA/cockpit-2.html" || fail 'the live page has no failure banner'
+grep -Fq 'vague-live' "$FAIL_DATA/cockpit-2.html" || fail 'the live page banner did not name the card'
+grep -Fq '<h1>Demo cockpit</h1>' "$FAIL_DATA/cockpit-2.html" || fail 'the old page was not kept'
+pass 'live refresh: a rejected card keeps the old page and the failure banner and log name the card, the step and the fix'
 
 # Regression (1): agent work before a captain item keeps it off section 1, for goal items and for held calls alike.
 SYNC_HOME="$TMP_ROOT/actionable-home"
