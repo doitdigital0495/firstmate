@@ -31,6 +31,7 @@ cat > "$T/dispatch" <<'SH'
 #!/usr/bin/env bash
 set -eu
 printf '%s\n' "$*" >> "$LAB/dispatch.log"
+if [ "$1" = relaunch ]; then rm -f "$LAB/state-$2"; exit 0; fi
 if [ -f "$LAB/block-$2" ]; then
   : > "$LAB/entered-$2"
   for ((i=0; i<200; i++)); do [ ! -f "$LAB/allow-$2" ] || break; sleep .05; done
@@ -64,7 +65,8 @@ printf 'kind=ship\n' > "$FM_STATE_OVERRIDE/$1.meta"
 SH
 cat > "$T/crew" <<'SH'
 #!/usr/bin/env bash
-if [ -f "$LAB/done-$1" ]; then printf 'state: done\n'; else printf 'state: working\n'; fi
+if [ -f "$LAB/state-$1" ]; then printf 'state: %s\n' "$(<"$LAB/state-$1")"
+elif [ -f "$LAB/done-$1" ]; then printf 'state: done\n'; else printf 'state: working\n'; fi
 SH
 chmod +x "$T/"{capacity,ready,dispatch,spawn,crew}
 printf '%s\n' '- demo [direct-PR] - lab project' > "$H/data/projects.md"
@@ -109,9 +111,9 @@ assert_equals "$before" "$(cksum "$H/state/goals/on.marks" "$H/state/goals/off.g
 assert_absent "$T/dispatch.log" 'shadow does not dispatch'
 assert_absent "$T/spawn.log" 'shadow does not replay admissions'
 assert_absent "$H/state/.wake-queue" 'shadow does not wake the owner'
-assert_grep 'shadow mark on/missing-task open' "$H/state/goal-push.log" 'shadow would reconcile'
+assert_no_grep 'mark on/missing-task' "$H/state/goal-push.log" 'a lost worker is not re-marked open'
 assert_grep 'shadow start on/one (one)' "$H/state/goal-push.log" 'shadow would route'
-assert_grep 'shadow goal wait is stale: on/wait' "$H/state/goal-push.log" 'shadow would flag stale wait'
+assert_no_grep 'goal wait is stale' "$H/state/goal-push.log" 'there is no stale wait notice'
 pass 'shadow logs proposals and leaves records, wakes and launch calls unchanged'
 
 printf 'enforce\n' > "$H/config/goal-push"
@@ -126,10 +128,10 @@ assert_absent "$T/dispatch.log" 'dry-run takes precedence over enforce'
 expected=$(printf 'new %s %s --wait --mode direct-PR --yolo off\n' one "$H/projects/demo" two "$H/projects/demo" three "$H/projects/demo")
 assert_equals "$expected" "$(<"$T/dispatch.log")" 'only three owner-local eligible calls reach real dispatch front door stub'
 assert_equals running "$("$G" export on | jq -r '.goals[0].items[] | select(.id == "one").state')" 'started item is marked running'
-assert_equals open "$("$G" export on | jq -r '.goals[0].items[] | select(.id == "missing-task").state')" 'orphan reopens'
+assert_equals running "$("$G" export on | jq -r '.goals[0].items[] | select(.id == "missing-task").state')" 'a lost worker is never flapped through open'
 assert_absent "$H/state/goals/off.marks" 'OFF goal never gets a mark'
 assert_equals 1 "$(grep -c 'goal briefs needed:.*on/missing-a.*on/missing-b' "$H/state/.wake-queue")" 'missing briefs are asked in one deduped batch'
-assert_equals 1 "$(grep -c 'goal wait is stale: on/wait' "$H/state/.wake-queue")" 'stale wait is asked once'
+assert_no_grep 'goal wait is stale' "$H/state/.wake-queue" 'no stale wait is ever asked'
 assert_equals 1 "$(grep -c 'captain item NOT on cockpit: on/captain' "$H/state/.wake-queue")" 'captain class wakes once'
 assert_grep 'enforce captain_missing=1' "$H/state/goal-push.log" 'pusher counts missing captain steps'
 capacity 0
@@ -140,28 +142,25 @@ assert_equals 1 "$(grep -c 'captain item NOT on cockpit: on/wait' "$H/state/.wak
 "$G" mark on wait open -- 'no longer waiting on the captain' >/dev/null
 pass 'enforce starts only startable ON drive items, observes headroom and caps starts at three'
 
-# Only a wait with no condition (30 min) or an external one (1 h) goes stale by age.
+# No wait kind goes stale by age: a wait is an automatic check or a worker, never a nag.
 now=$(date +%s)
 printf '%s\n' 'item [id=w-none] [owner=main]: no condition' 'item [id=w-captain] [owner=main]: captain wait' \
   'item [id=w-item] [owner=main]: item wait' 'item [id=w-until] [owner=main]: until wait' \
-  'item [id=w-ext-young] [owner=main]: young external wait' 'item [id=w-ext-old] [owner=main]: old external wait' > "$T/waitkinds.items"
+  'item [id=w-ext-old] [owner=main]: old external wait' > "$T/waitkinds.items"
 start waitkinds
 {
   printf 'goal [goal=waitkinds] [item=w-none] [state=waiting] [at=%s]: wait\n' "$((now - 4000))"
   printf 'goal [goal=waitkinds] [item=w-captain] [state=waiting] [on=captain%%3Averify] [at=%s]: wait\n' "$((now - 4000))"
   printf 'goal [goal=waitkinds] [item=w-item] [state=waiting] [on=item%%3Aw-none] [at=%s]: wait\n' "$((now - 4000))"
   printf 'goal [goal=waitkinds] [item=w-until] [state=waiting] [on=until%%3A%s] [at=%s]: wait\n' "$((now + 90000))" "$((now - 4000))"
-  printf 'goal [goal=waitkinds] [item=w-ext-young] [state=waiting] [on=external%%3Aci] [at=%s]: wait\n' "$((now - 2000))"
   printf 'goal [goal=waitkinds] [item=w-ext-old] [state=waiting] [on=external%%3Aci] [at=%s]: wait\n' "$((now - 4000))"
 } >> "$H/state/goals/waitkinds.marks"
 "$P" run
-for id in w-none w-ext-old; do
-  assert_equals 1 "$(grep -c "goal wait is stale: waitkinds/$id" "$H/state/.wake-queue")" "$id is a stale wait and wakes once"
-done
-for id in w-captain w-item w-until w-ext-young; do
-  assert_no_grep "goal wait is stale: waitkinds/$id" "$H/state/goal-push.log" "$id has a live condition and is never stale"
-done
-pass 'a wait with an on= condition is not stale by age alone'
+"$P" run
+assert_no_grep 'goal wait is stale' "$H/state/.wake-queue" 'no wait kind wakes the owner as stale'
+assert_no_grep 'goal wait is stale' "$H/state/goal-push.log" 'no wait kind is logged as stale'
+assert_no_grep 'mark waitkinds' "$H/state/goal-push.log" 'the pusher never re-marks a wait'
+pass 'no wait goes stale by age, and the pusher neither nags nor re-marks it'
 
 # Publish the same canonical landing event as the PR watcher in the lab.
 pr='https://github.com/example/demo/pull/1'
@@ -553,5 +552,48 @@ show=$("$G" show external)
 assert_contains "$show" 'worker: ext-live (running); wait: on external:provider' 'show pairs the live worker with the external reason'
 assert_contains "$show" 'worker: ext-blocked (not running); waiting on: root; wait: on external:provider' 'show exposes an unstaffed waiting item'
 pass 'external waits start or queue linked work within headroom without duplicate or captain launches'
+
+# Only a working worker is someone on an item. Anything else is relaunched in the same pass.
+for id in rl-block rl-failed rl-parked rl-named rl-work; do brief "$id"; done
+printf '%s\n' \
+  'item [id=blocked] [owner=main] [task=rl-block]: external check, worker blocked' \
+  'item [id=failed] [owner=main] [task=rl-failed]: running, worker failed' \
+  'item [id=parked] [owner=main] [task=rl-parked]: external check, worker parked on nothing' \
+  'item [id=named] [owner=main] [task=rl-named]: external check, worker parked on a keyed question' \
+  'item [id=working] [owner=main] [task=rl-work]: external check, worker working' > "$T/relaunch.items"
+start relaunch
+for id in blocked parked named working; do
+  "$G" mark relaunch "$id" waiting --on external:provider -- 'provider pending' >/dev/null
+done
+"$G" mark relaunch failed running --task rl-failed -- 'started' >/dev/null
+for id in rl-block rl-failed rl-parked rl-named rl-work; do printf 'kind=ship\n' > "$H/state/$id.meta"; done
+printf 'working [at=1]: pipeline gate\n' > "$H/state/rl-parked.status"
+printf 'needs-decision [key=which-provider] [at=1]: which provider account?\n' > "$H/state/rl-named.status"
+printf 'blocked [at=1]: provider refused the request\n' > "$H/state/rl-block.status"
+printf 'blocked\n' > "$T/state-rl-block"
+printf 'failed\n' > "$T/state-rl-failed"
+printf 'parked\n' > "$T/state-rl-parked"
+printf 'parked\n' > "$T/state-rl-named"
+: > "$T/dispatch.log"
+capacity 3
+"$P" run --dry-run
+assert_no_grep 'relaunch ' "$T/dispatch.log" 'shadow never relaunches'
+assert_grep 'shadow relaunch relaunch/blocked (rl-block): worker blocked' "$H/state/goal-push.log" 'shadow names the relaunch it would make'
+"$P" run
+for id in rl-block rl-failed rl-parked; do
+  assert_equals 1 "$(grep -c "^relaunch $id --note " "$T/dispatch.log")" "$id: a worker nobody is working is relaunched in the same pass"
+done
+assert_grep 'Last status: blocked [at=1]: provider refused the request' "$T/dispatch.log" 'the relaunch note carries the blocker'
+assert_no_grep 'relaunch rl-named ' "$T/dispatch.log" 'a parked worker with a keyed needs-decision has named its blocker'
+assert_no_grep 'relaunch rl-work ' "$T/dispatch.log" 'a working worker is left alone'
+assert_equals 'running' "$("$G" export relaunch | jq -r '.goals[0].items[] | select(.id == "blocked").state')" 'the relaunched wait is bound running'
+assert_grep '[item=blocked] [state=running] [task=rl-block]' "$H/state/goals/relaunch.marks" 'the running mark names the relaunched task'
+assert_equals 'waiting waiting' "$("$G" export relaunch | jq -r '[.goals[0].items[] | select(.id == "named" or .id == "working") | .state] | join(" ")')" 'items with a worker on them keep their wait'
+assert_equals 1 "$(grep -c '\[item=failed\] \[state=running\]' "$H/state/goals/relaunch.marks")" 'a running item is not re-marked for a dead worker'
+printf 'blocked\n' > "$T/state-rl-block"
+"$P" run
+assert_equals 1 "$(grep -c '^relaunch rl-block ' "$T/dispatch.log")" 'a worker that blocks again is not relaunched inside the retry window'
+assert_equals 0 "$(grep -c 'goal wait is stale' "$H/state/.wake-queue" || true)" 'no stale wait wake'
+pass 'blocked, failed and unnamed parked workers restart in one pass; working and named-blocker workers are left alone'
 
 echo '# all fm-goal-push tests passed'

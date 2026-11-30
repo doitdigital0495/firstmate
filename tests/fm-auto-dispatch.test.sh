@@ -239,4 +239,17 @@ err=$(FM_AUTODISPATCH_RETRY_SECS=y "$AD" list 2>&1) && fail 'a bad retry interva
 assert_contains "$err" 'FM_AUTODISPATCH_RETRY_SECS' 'the bad interval names itself'
 pass 'bad tuning refuses with the variable named'
 
+# The relaunch verb is the pusher's: it needs a goal binding, a launched task,
+# and its pacing stamp, and it never starts a task that has no record.
+err=$("$AD" relaunch --goal-task some-task --note n 2>&1) && fail 'relaunch outside the pusher must refuse'
+assert_contains "$err" 'from the goal pusher' 'relaunch names its caller'
+out=$(FM_GOAL_PUSH_BINDING=g/i "$AD" relaunch --goal-task no-record --note n 2>&1)
+assert_contains "$out" 'skip no-record: no task record to relaunch' 'relaunch never starts a task that has no record'
+mkdir -p "$HOME_DIR/state/auto-dispatch-attempt"
+printf 'kind=ship\n' > "$HOME_DIR/state/paced.meta"
+date +%s > "$HOME_DIR/state/auto-dispatch-attempt/paced"
+out=$(FM_GOAL_PUSH_BINDING=g/i "$AD" relaunch --goal-task paced --note n 2>&1)
+assert_contains "$out" 'skip paced: last relaunch' 'a relaunch inside the retry window is paced'
+pass 'relaunch is pusher-only, needs a launched task and is paced'
+
 echo '# all fm-auto-dispatch tests passed'
