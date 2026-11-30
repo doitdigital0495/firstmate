@@ -82,7 +82,8 @@ Page contract checked by --verify-page:
     captain goal items are omitted while an item: or external: wait or an after dependency
     names an unfinished non-captain item in the same goal;
     each stable key has one flat card, with the key kept out of the visible text
-  - Question/Task cards show type, title, one Purpose paragraph and Goal, then choices
+  - Question/Task cards show type, title, one Purpose paragraph, the question when set,
+    and Goal, then choices
     with consequences and a marked recommendation, or numbered steps and expected result
   - a host answer form belongs directly inside its matching card and contributes controls,
     not a second copy of the question, options or context

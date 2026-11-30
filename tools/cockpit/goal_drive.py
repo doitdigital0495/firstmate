@@ -513,15 +513,16 @@ def captain_card(row, form=None, labels=LABELS_EN):
     key = html.escape(row['key'], quote=True)
     kind = row['type']
     missing = missing_names(row['missing'])
-    about = row['about'] or (row['question'] if row['question'] != row['title'] else '')
-    context = ' '.join(filter(None, (html.escape(about), missing_marker('Purpose', labels) if 'Purpose' in missing else '')))
+    context = ' '.join(filter(None, (html.escape(row['about']), missing_marker('Purpose', labels) if 'Purpose' in missing else '')))
     opening, radios, controls = answer_form(form, row) if form is not None else ('', {}, '')
     goal = ', '.join(f'<a href="#doel-{html.escape(gid, quote=True)}">{html.escape(title)}</a>'
                      for gid, title in row['goal_links'].items()) or labels['no_goal']
     body = (f'<p data-captain-field="type">{labels["taak" if kind == "taak" else "vraag"]}</p>'
             f'<h3 data-captain-field="title">{html.escape(row["title"]) or missing_marker("Title", labels)}</h3>'
-            f'<p data-captain-field="context"><b>{labels["purpose"]}</b> {context}</p>'
-            f'<p data-captain-field="goal"><b>{labels["goal"]}</b> {goal}</p>')
+            f'<p data-captain-field="context"><b>{labels["purpose"]}</b> {context}</p>')
+    if row['question']:
+        body += f'<p data-captain-field="question">{html.escape(row["question"])}</p>'
+    body += f'<p data-captain-field="goal"><b>{labels["goal"]}</b> {goal}</p>'
     if kind == 'taak':
         items = ''.join(f'<li>{captain_step(text)}</li>' for texts in row['steps'].values() for text in texts)
         notices = ' '.join(missing_marker(f, labels) for f in ('Steps', 'URL or click path') if f in missing)
