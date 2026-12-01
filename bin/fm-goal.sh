@@ -227,10 +227,10 @@
 # `--with-task-location` appends local or other for home-scoped lane matching.
 #
 # `launch-links [--goal-push] [task]` prints tab-separated task and verdict
-# (startable, blocked, or off) for linked items owned by this home. It uses
-# local parent records for secondmates, and refuses remote or unreadable
-# routes. Only the scoped pusher view admits an otherwise eligible external
-# wait; it is not an ordinary automatic start.
+# (startable, blocked, or off) for linked items owned by this home, using the
+# active wait projection. It uses local parent records for secondmates and
+# refuses remote or unreadable routes. Only the scoped pusher view admits an
+# otherwise eligible external wait; it is not an ordinary automatic start.
 #
 # `ready` checks every drive item in scope, even when drive is OFF. It checks
 # the owner's written brief for unresolved tokens, or uses the same owner-local
@@ -2830,6 +2830,14 @@ cmd_evidence() {
   FM_GOAL_RECORDING_EVIDENCE=1 cmd_mark "$id" "$item" evidence --task "$FM_TASK_ID" -- "$*"
 }
 
+# Compare against the persisted wait, not its projected open state. Include
+# the condition so replacing one wait with another in the same second counts.
+_fm_goal_push_mark_snapshot() {  # <idx>
+  local i=$1 state=${FM_GOAL_M_STATES[$1]}
+  [ -z "${FM_GOAL_WAIT_CLEARED[$i]-}" ] || state=waiting
+  printf '%s:%s:%s:%s' "${FM_GOAL_ITEMS_OWNERS[$i]}" "$state" "${FM_GOAL_M_ATS[$i]}" "${FM_GOAL_M_ON[$i]-}"
+}
+
 # Automatic reconciliation may not overwrite a newer mark or touch an OFF
 # goal. The main-home call checks under the same lock as the drive switch.
 _fm_goal_mark_push_guard() {  # <goal> <item> <state-dir> <data-dir>
@@ -2838,7 +2846,7 @@ _fm_goal_mark_push_guard() {  # <goal> <item> <state-dir> <data-dir>
   local idx
   fm_goal_fold "$1" "$3" "$4" "$(date +%s)"
   idx=$(_fm_goal_index_of "$2") || return 1
-  [ "$FM_GOAL_PUSH_EXPECT" = "${FM_GOAL_ITEMS_OWNERS[$idx]}:${FM_GOAL_M_STATES[$idx]}:${FM_GOAL_M_ATS[$idx]}" ] || {
+  [ "$FM_GOAL_PUSH_EXPECT" = "$(_fm_goal_push_mark_snapshot "$idx")" ] || {
     fm_goal_log 'push mark refused: the item changed since the pusher read it'
     return 1
   }
@@ -3335,6 +3343,7 @@ cmd_launch_links() {
     id=${path##*/}; id=${id%.goal}
     _fm_goal_open_record "$id" "$FM_GOAL_VIEW_STATE" >/dev/null 2>&1 || continue
     fm_goal_fold "$id" "$FM_GOAL_VIEW_STATE" "$FM_GOAL_VIEW_DATA" "$now"
+    _fm_goal_project_waits "$FM_GOAL_VIEW_STATE" "$FM_GOAL_VIEW_DATA" "$owner"
     for ((i=0; i<FM_GOAL_ITEM_COUNT; i++)); do
       [ "${FM_GOAL_ITEMS_OWNERS[$i]}" = "$owner" ] || continue
       task=${FM_GOAL_ITEMS_TASKS[$i]}

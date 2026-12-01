@@ -16,7 +16,7 @@
 # A drive item waiting on external:<condition> can route its linked, unstarted
 # task through the same broker and admission budget without first clearing the
 # wait. Queued starts retain the wait; a successful start records running.
-# Captain-class items and captain waits are never dispatched from a wait.
+# Captain-class items and uncleared captain waits are never dispatched.
 # Only a working worker is someone on an item. A launched task whose worker is
 # blocked, failed, paused, or parked with no keyed needs-decision is relaunched
 # in the same pass through fm-auto-dispatch.sh relaunch (fm-dispatch.sh
@@ -51,6 +51,7 @@ load_goal() {
   _fm_goal_open_record "$1" "$FM_GOAL_VIEW_STATE" >/dev/null 2>&1 &&
     [ "$FM_GOAL_REC_DRIVE" = driven ] &&
     fm_goal_fold "$1" "$FM_GOAL_VIEW_STATE" "$FM_GOAL_VIEW_DATA" "$(date +%s)" || return 1
+  _fm_goal_project_waits "$FM_GOAL_VIEW_STATE" "$FM_GOAL_VIEW_DATA" "${FM_GOAL_VIEW_OWNER:-main}"
   for ((i=0; i<FM_GOAL_ITEM_COUNT; i++)); do
     case "${FM_GOAL_M_STATES[$i]}" in open|running) owned "$i" && _fm_goal_derive_binding "$i" ;; esac
   done
@@ -132,7 +133,7 @@ mark() {
   [ -z "$task" ] || bind=(--task "$task")
   log "mark $goal/$item $next: $note"
   [ "$run_mode" = enforce ] && [ "$(mode)" = enforce ] || return 1
-  out=$(FM_GOAL_PUSH_EXPECT="${FM_GOAL_ITEMS_OWNERS[$i]}:${FM_GOAL_M_STATES[$i]}:${FM_GOAL_M_ATS[$i]}" \
+  out=$(FM_GOAL_PUSH_EXPECT="$(_fm_goal_push_mark_snapshot "$i")" \
     "$SCRIPT_DIR/fm-goal.sh" mark "$goal" "$item" "$next" ${bind[@]+"${bind[@]}"} -- "$note" 2>&1) || rc=$?
   if [ "$rc" -eq 0 ]; then
     log "mark result $goal/$item $next: landed"
