@@ -38,7 +38,7 @@ if [ -f "$LAB/block-$2" ]; then
   [ -f "$LAB/allow-$2" ] || exit 1
 fi
 if [ -f "$LAB/steal-$2" ]; then
-  "$GOAL_CMD" mark race race-item waiting --on captain:other -- 'owner moved first' >/dev/null
+  "$GOAL_CMD" mark "$(<"$LAB/steal-$2")" "$2" waiting --on captain:other -- 'owner moved first' >/dev/null
 fi
 if [ -f "$LAB/hold-$2" ]; then
   "$QUEUE_CMD" add "$2" --reason 'lab admission hold' -- "$2" "$3"
@@ -211,11 +211,54 @@ assert_equals "held $H/projects/demo" "$(<"$T/spawn.log")" 'resuming replays hel
 assert_equals 4 "$(wc -l < "$T/dispatch.log" | tr -d ' ')" 'OFF stops additional starts, with no second dispatch for the hold'
 pass 'switch events and held queue replay preserve OFF safety'
 
+# Advance only this fixture's clock so the same persisted wait crosses expiry.
+(
+  export wait_clock=$(( $(date +%s) + 1 ))
+  date() {
+    if [ "$#" -eq 1 ] && [ "$1" = +%s ]; then printf '%s\n' "$wait_clock"; else command date "$@"; fi
+  }
+  export -f date
+  expiry=$((wait_clock + 1))
+  brief released
+  printf '%s\n' 'item [id=released] [owner=main] [task=released]: wait for the clock' > "$T/release.items"
+  start release
+  "$G" mark release released waiting --on "until:$expiry" -- 'hold until expiry' >/dev/null
+  assert_equals $'released\tblocked' "$("$G" launch-links released)" 'the launch guard blocks before expiry'
+  if "$P" eligible release/released released; then fail 'the pusher guard admitted a future wait'; fi
+  "$P" run
+  assert_no_grep 'new released ' "$T/dispatch.log" 'the pusher does not dispatch before expiry'
+
+  "$G" pause release >/dev/null
+  wait_clock=$expiry
+  assert_equals $'released\toff' "$("$G" launch-links released)" 'expiry cannot release an OFF goal'
+  if "$P" eligible release/released released; then fail 'the pusher guard admitted an OFF goal'; fi
+  "$P" run
+  assert_no_grep 'new released ' "$T/dispatch.log" 'the pusher does not dispatch while OFF at expiry'
+
+  "$G" resume release >/dev/null
+  assert_equals $'released\tstartable' "$("$G" launch-links released)" 'the launch guard admits at expiry'
+  "$P" eligible release/released released || fail 'the pusher guard blocked at expiry'
+  "$P" run
+  assert_equals 1 "$(grep -c '^new released ' "$T/dispatch.log")" 'the pusher dispatches at expiry exactly once'
+  assert_grep 'mark result release/released running: landed' "$H/state/goal-push.log" 'the running mark matches the persisted wait'
+
+  brief rewait
+  printf '%s\n' 'item [id=rewait] [owner=main] [task=rewait]: owner replaces the wait' > "$T/rewait.items"
+  start rewait
+  "$G" mark rewait rewait waiting --on "until:$expiry" -- 'already expired' >/dev/null
+  printf 'rewait\n' > "$T/steal-rewait"
+  "$P" run
+  assert_grep 'mark result rewait/rewait running: refused rc=1 (fm-goal: push mark refused: the item changed since the pusher read it)' \
+    "$H/state/goal-push.log" 'a same-second replacement wait beats the pusher mark'
+  assert_equals $'rewait\tblocked' "$("$G" launch-links rewait)" 'the new wait was not overwritten'
+)
+pass 'a bound until wait dispatches and records running at expiry only while ON'
+
 # The pusher logs the guarded write's result, not only the attempt.
 brief race-item
 printf '%s\n' 'item [id=race-item] [owner=main] [task=race-item]: owner moves first' > "$T/race.items"
 start race
-: > "$T/steal-race-item"
+printf 'race\n' > "$T/steal-race-item"
 "$P" run
 assert_grep 'enforce mark race/race-item running: started race-item' "$H/state/goal-push.log" 'the attempt is logged'
 assert_grep 'mark result race/race-item running: refused rc=1 (fm-goal: push mark refused: the item changed since the pusher read it)' \
